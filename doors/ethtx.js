@@ -149,11 +149,17 @@
             // first failure is at least STALE_MS old, so syncAtMs (never moved past it by a failure) is too.
             if (u && (pending > u.nonce || now - u.at >= STALE_MS)) st.unk = u = null;
             if (!u) return gate();
+            // third review T1: an unknown attempt whose own deadline has passed (a taker's lock after the maker gave up
+            // its notice) is NEVER broadcast again. Its nonce is filled by THIS send instead: signed at u.nonce, it either
+            // fills the gap (u never reached a node) or replaces u in the pools (the expired lock is cancelled); a refusal
+            // that the slot is taken means u is out of our hands (mined or held at a higher price) and is forgotten.
+            if (refused(u)) return fill();
             // 0.1.84 (B1): an earlier attempt's outcome is unknown and the chain has not passed its nonce. If it never
             // reached a node it is a GAP: everything signed above it would queue behind it and never mine (the time-
             // critical withdraw that reveals a secret, a refund, a counter-leg). Re-broadcast THOSE SAME BYTES first:
             // the same transaction, so it cannot pay twice; accepted / "already known" = the gap is filled, sign above it.
             rpc.sendRawTransaction(u.raw, function (eR, hR) {
+                if (eR && eR.stopped) return fill();   // T1: its deadline passed between endpoint attempts
                 var inPool = (!eR && hR && String(hR).indexOf('0x') === 0) || (eR && KNOWN.test(String(eR.message)));   // any endpoint has it
                 // 0.1.85: a retry of the SAME call is that very tx, now in a pool: answer its hash, sign nothing
                 if (inPool) return sameIntent(u, job) ? done(null, txHashOf(u.raw)) : above();
@@ -164,7 +170,9 @@
                     + Math.round(STALE_MS / 1000) + ' s old.');
                 ge.notSent = true; ge.gap = true;
                 done(ge);
-            });
+            }, u.authorize ? function () { var no = refused(u); return no ? no.message : null; } : null);
+            /** T1: sign this send at the expired attempt's nonce (see above). */
+            function fill() { alloc = u.nonce; newNext = Math.max(st.next, u.nonce + 1); gate(); }
             /** The re-broadcast attempt is in a pool (or its slot is spent): this send signs strictly above it. */
             function above() {
                 if (alloc <= u.nonce) { alloc = u.nonce + 1; newNext = alloc + 1; }
@@ -215,6 +223,8 @@
              *  (it was set to now on every failure, so repeated failures postponed the STALE_MS heal for ever): it keeps the
              *  value this send's allocation computed (now only when it allocated from an in-sync or healed "pending"). */
             function skip(n) { if (st.next < n + 1) st.next = n + 1; st.syncAtMs = newSync; }
+            /** T1: this send took the unknown attempt's nonce (accepted, or the slot is taken): that attempt is settled. */
+            function forgetUnk() { if (st.unk && st.unk.nonce === alloc) st.unk = null; }
             function sign(gp) {
                 var raw, no1 = refused(job);
                 if (no1) return done(no1);   // R2: nothing signed; the slot alloc stays free (st.next is untouched)
@@ -242,7 +252,7 @@
                             if (e4 && refusedByAll(e4)) {
                                 // refused everywhere: nothing went out. A taken slot (another instance's tx, or a lagging
                                 // "pending" read) is skipped from now on instead of being refused again until the heal.
-                                if (e4.rejectedByAll.some(function (m) { return SLOT_TAKEN.test(m); })) skip(alloc);
+                                if (e4.rejectedByAll.some(function (m) { return SLOT_TAKEN.test(m); })) { skip(alloc); forgetUnk(); }
                                 return done(notSent(e4));
                             }
                             if (e4 || !txHash || String(txHash).indexOf('0x') !== 0) {   // MAY have gone out
@@ -251,11 +261,12 @@
                                 // keep the bytes: the next send re-broadcasts them first (an older unknown below this one was
                                 // accepted on its own re-broadcast, or this send would not have been signed); and remember the
                                 // call, so a retry of it is answered with this tx instead of a second one (0.1.85)
-                                st.unk = { nonce: alloc, raw: raw, at: _now(), to: job.to, data: job.data, value: job.value };
+                                st.unk = { nonce: alloc, raw: raw, at: _now(), to: job.to, data: job.data, value: job.value, authorize: job.authorize };
                                 if (eu.txHash) st.tried.push({ hash: eu.txHash, to: job.to, data: job.data, value: job.value, at: st.unk.at });
                                 return done(eu);
                             }
                             st.next = newNext; st.syncAtMs = newSync;    // commit ONLY after a successful broadcast
+                            forgetUnk();
                             done(null, txHash);
                         });
                     }, job.authorize ? function () { var no = refused(job); return no ? no.message : null; } : null);

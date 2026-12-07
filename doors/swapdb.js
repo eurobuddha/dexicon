@@ -96,6 +96,7 @@
             "ALTER TABLE `swaps` ADD COLUMN `mycoinamount` text",
             "ALTER TABLE `swaps` ADD COLUMN `mycointoken` varchar(200)",
             "ALTER TABLE `swaps` ADD COLUMN `mycoinowner` text",
+            "ALTER TABLE `swaps` ADD COLUMN `resid` varchar(80)",   // 0.1.92 (T2): the USDT reservation's owner id
             "ALTER TABLE `market_trades` ADD COLUMN `tokenid` varchar(200)",
             "UPDATE `market_trades` SET `tokenid` = CASE WHEN `price` >= 0.5 THEN '" + AX.trading.USDT_TOKENID +
                 "' ELSE '" + AX.trading.MINIMA_TOKENID + "' END WHERE `tokenid` IS NULL OR `tokenid` = ''"
@@ -177,16 +178,17 @@
     }
     /** Re-review N3 (0.1.91): a reservation row is only ever INSERTED, never written over: one statement that writes
      *  nothing when a row for this hash exists (another attempt owns it) or, with cond (mdsw.usdtLockHeldSql), when this
-     *  context no longer holds the USDT lease. s.created is the attempt's generation: the row is read back, and
-     *  cb(err, mine) says whether the row stored is THIS attempt's. */
+     *  context no longer holds the USDT lease. s.resId is the attempt's unique owner id (0.1.92, T2: it was `created`,
+     *  which two contexts can share): the row is read back, and cb(err, mine) says whether the row stored is THIS
+     *  attempt's. */
     function insertSwapIfAbsent(s, cond, cb) {
         var h = esc(norm(s.hash));
-        var put = function (q) { write(q, function (eW) { getSwap(s.hash, function (eR, got) { cb(eW || eR || null, !eW && !eR && !!got && Number(got.created) === Number(s.created)); }); }); };
+        var put = function (q) { write(q, function (eW) { getSwap(s.hash, function (eR, got) { cb(eW || eR || null, !eW && !eR && !!got && !!s.resId && got.resId === s.resId); }); }); };
         put("INSERT INTO `swaps` (`hash`,`role`,`direction`,`selltoken`,`sellamount`,`buytoken`,`buyamount`," +
-            "`counterparty`,`status`,`contractid`,`mytimelock`,`mylegminima`,`created`,`updated`) SELECT '" +
+            "`counterparty`,`status`,`contractid`,`mytimelock`,`mylegminima`,`created`,`updated`,`resid`) SELECT '" +
             h + "','" + esc(s.role) + "','" + esc(s.direction) + "','" + esc(s.sellToken) + "','" + esc(s.sellAmount) + "','" +
             esc(s.buyToken) + "','" + esc(s.buyAmount) + "','" + esc(s.counterparty) + "','" + esc(s.status) + "','" + esc(s.contractId) + "'," +
-            num(s.myTimelock) + "," + (s.myLegIsMinima ? 1 : 0) + "," + num(s.created) + "," + now() +
+            num(s.myTimelock) + "," + (s.myLegIsMinima ? 1 : 0) + "," + num(s.created) + "," + now() + ",'" + esc(s.resId) + "'" +
             " WHERE NOT EXISTS (SELECT 1 FROM `swaps` WHERE `hash`='" + h + "')" + (cond || ''));
     }
     /**
@@ -245,7 +247,7 @@
             sellToken: r.SELLTOKEN, sellAmount: r.SELLAMOUNT, buyToken: r.BUYTOKEN, buyAmount: r.BUYAMOUNT,
             counterparty: r.COUNTERPARTY, status: r.STATUS, contractId: r.CONTRACTID,
             myTimelock: Number(r.MYTIMELOCK), myLegIsMinima: Number(r.MYLEGMINIMA) !== 0,
-            created: Number(r.CREATED), updated: Number(r.UPDATED)
+            created: Number(r.CREATED), updated: Number(r.UPDATED), resId: r.RESID == null ? '' : String(r.RESID)
         };
     }
     function getSwap(hash, cb) {
@@ -256,8 +258,11 @@
     /** Remove a swap row — release a record-before-broadcast reservation whose lock PROVABLY never broadcast. Never
      *  call for a lock that may have landed. */
     function deleteSwap(hash, cb) { write("DELETE FROM `swaps` WHERE `hash`='" + esc(norm(hash)) + "'", cb); }
-    /** Re-review N3 (0.1.91): delete the row only while it is still generation `created` (compare-and-delete). */
-    function deleteSwapIf(hash, created, cb) { write("DELETE FROM `swaps` WHERE `hash`='" + esc(norm(hash)) + "' AND `created`=" + num(created), cb); }
+    /** Re-review N3 (0.1.91), T2 (0.1.92): delete the row only while it is still reservation `resId` (compare-and-
+     *  delete on the unique owner id; '' = a row written by no reservation, i.e. before 0.1.92). */
+    function deleteSwapIf(hash, resId, cb) {
+        write("DELETE FROM `swaps` WHERE `hash`='" + esc(norm(hash)) + "' AND " + (resId ? "`resid`='" + esc(resId) + "'" : "(`resid` IS NULL OR `resid`='')"), cb);
+    }
     function allSwaps(cb) {
         read("SELECT * FROM `swaps` ORDER BY `created` DESC", function (e, rs) { cb(e, e ? [] : rs.map(readSwap)); });
     }

@@ -163,18 +163,21 @@
         });
     }
     /** One step at a time in this context. A step whose callbacks never come back (stock mds.js never answers a 4xx/5xx)
-     *  is given up after USDT_GATE_MAX_MS, checked when the next step queues (the service has no timers); a step given up
-     *  never writes (slot.dead). */
+     *  is given up after USDT_GATE_MAX_MS: by a timer where the context has one (0.1.92, third review T4: the page's
+     *  queued buys waited for ever), else when the next step queues (the service has no timers). A step given up
+     *  answers its caller at once (slot.giveUp, exactly once) and never writes (slot.dead). */
     function usdtSerial(fn) {
-        if (usdtHeld && _now() - usdtHeld.at > USDT_GATE_MAX_MS) { usdtHeld.dead = true; usdtHeld.release(); }
+        if (usdtHeld && _now() - usdtHeld.at > USDT_GATE_MAX_MS) giveUp(usdtHeld);
         usdtQ.push(fn); usdtNext();
     }
     function usdtNext() {
         if (usdtHeld || !usdtQ.length) return;
-        var fn = usdtQ.shift(), h = usdtHeld = { at: _now(), dead: false };
+        var fn = usdtQ.shift(), h = usdtHeld = { at: _now(), dead: false, giveUp: null };
         h.release = function () { if (usdtHeld === h) { usdtHeld = null; usdtNext(); } };
+        if (typeof g.setTimeout === 'function') g.setTimeout(function () { if (usdtHeld === h) giveUp(h); }, USDT_GATE_MAX_MS + 1000);
         fn(h);
     }
+    function giveUp(h) { h.dead = true; if (h.giveUp) h.giveUp(); h.release(); }
     function gateErr(m, k) { var e = new Error(m); if (k) e[k] = true; return e; }
     /**
      * Reserve needRaw of my USDT for the lock that `row` records (its swap row: hash, sellAmount, status STARTED or
@@ -187,7 +190,9 @@
      */
     function reserveUsdt(o, row, needRaw, cb) {
         var M = AX.mds, DB = AX.swapdb;
+        cb = AX.flow.once(cb);
         usdtSerial(function (slot) {
+            slot.giveUp = function () { cb(gateErr('the USDT check took over ' + USDT_GATE_MAX_MS / 1000 + ' s and was given up; nothing was sent')); };
             // a step given up as hung never releases the lease: by then the next step of this context holds it
             var done = function (e) { if (slot.dead) return slot.release(), cb(e); M.usdtLockRelease(function () { slot.release(); cb(e); }); };
             M.usdtLockAcquire(USDT_GATE_MAX_MS, function (won) {
@@ -195,15 +200,20 @@
                 usdtCovers(o, needRaw, row.hash, function (short) {
                     if (short) { var se = gateErr(short, 'short'); return done(se); }
                     if (slot.dead) return done(gateErr('the USDT check took over ' + USDT_GATE_MAX_MS / 1000 + ' s and was given up; nothing was reserved'));
-                    row.created = lastGen = Math.max(_now(), lastGen + 1);   // this attempt's generation (N3)
+                    row.created = lastGen = Math.max(_now(), lastGen + 1);   // ordering only (settle / lastTry read it)
+                    // T2 (0.1.92): ownership is this unique id, never the timestamp (two contexts can mint one `created`)
+                    // ponytail: Math.random ids, unique not secret (~100 bits); a CSPRNG id only if one is ever needed
+                    row.resId = _now().toString(36) + '.' + Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12);
                     DB.insertSwapIfAbsent(row, M.usdtLockHeldSql(), function (eW, mine) {
-                        if (eW || !mine)   // N1: no durable row of THIS attempt → no lock
-                            return done(gateErr('the USDT reservation was not written (' + (eW ? eW.message
-                                : 'a row for this hashlock exists, or the reserve step lost its lease') + '); nothing was sent'));
-                        if (slot.dead)      // given up while the write was in flight: its check is stale, so its row goes
-                            return DB.deleteSwapIf(row.hash, row.created, function () { done(gateErr('the USDT check took over '
-                                + USDT_GATE_MAX_MS / 1000 + ' s and was given up; nothing was sent')); });
-                        done(null);
+                        // N1: no durable row of THIS attempt → no lock. T3 (0.1.92): the write may have committed even
+                        // when its read-back failed, and a step given up has a stale check: either way the row of THIS
+                        // reservation (and only it: the unique id) is removed before the caller hears "nothing sent".
+                        var why = eW ? eW.message : !mine ? 'a row for this hashlock exists, or the reserve step lost its lease'
+                            : slot.dead ? 'the USDT check took over ' + USDT_GATE_MAX_MS / 1000 + ' s and was given up' : '';
+                        if (!why) return done(null);
+                        DB.deleteSwapIf(row.hash, row.resId, function (eD) {
+                            done(gateErr('the USDT reservation was not made (' + why + ')' + (eD ? '; its row could not be removed (' + eD.message + ')' : '') + '; nothing was sent'));
+                        });
                     });
                 });
             });

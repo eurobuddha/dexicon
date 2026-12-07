@@ -96,7 +96,6 @@
             "ALTER TABLE `swaps` ADD COLUMN `mycoinamount` text",
             "ALTER TABLE `swaps` ADD COLUMN `mycointoken` varchar(200)",
             "ALTER TABLE `swaps` ADD COLUMN `mycoinowner` text",
-            "ALTER TABLE `swaps` ADD COLUMN `resid` varchar(80)",   // 0.1.92 (T2): the USDT reservation's owner id
             "ALTER TABLE `market_trades` ADD COLUMN `tokenid` varchar(200)",
             "UPDATE `market_trades` SET `tokenid` = CASE WHEN `price` >= 0.5 THEN '" + AX.trading.USDT_TOKENID +
                 "' ELSE '" + AX.trading.MINIMA_TOKENID + "' END WHERE `tokenid` IS NULL OR `tokenid` = ''"
@@ -105,7 +104,7 @@
         AX.flow.each(ddl, function (stmt, i, next) { write(stmt, next); }, function (err) {
             if (err) return cb && cb(err);
             AX.flow.each(migrations, function (stmt, i, next) { write(stmt, function () { next(); }); },
-                function () { cb && cb(null); });
+                function () { ensureResid(function () { cb && cb(null); }); });
         });
     }
 
@@ -176,6 +175,22 @@
             esc(s.buyToken) + "','" + esc(s.buyAmount) + "','" + esc(s.counterparty) + "','" + esc(s.status) + "','" + esc(s.contractId) + "'," +
             num(s.myTimelock) + "," + (s.myLegIsMinima ? 1 : 0) + "," + num(s.created) + "," + now() + ")", cb);
     }
+    /** 0.1.92 (T2) needs `swaps.resid`, the USDT reservation's owner id. F3 (0.1.93): it is not a best-effort migration:
+     *  added if missing, then CHECKED by reading it. While it cannot be read, every USDT reservation is refused with the
+     *  reason (nothing is locked) and the next one tries to add it again; init says so loudly but lets the rest run.
+     *  cb(err|null). */
+    var residOk = false;
+    function ensureResid(cb) {
+        if (residOk) return cb(null);
+        write("ALTER TABLE `swaps` ADD COLUMN `resid` varchar(80)", function () {   // fails harmlessly when it exists
+            read("SELECT `resid` FROM `swaps` WHERE 1=0", function (e) {
+                if (!e) { residOk = true; return cb(null); }
+                var me = new Error('the swaps table has no usable `resid` column (' + e.message + '): USDT locks are refused until it is added; it is tried again on the next one');
+                try { g.MDS.log('[AtomiX] SCHEMA ERROR — ' + me.message); } catch (x) { }
+                cb(me);
+            });
+        });
+    }
     /** Re-review N3 (0.1.91): a reservation row is only ever INSERTED, never written over: one statement that writes
      *  nothing when a row for this hash exists (another attempt owns it) or, with cond (mdsw.usdtLockHeldSql), when this
      *  context no longer holds the USDT lease. s.resId is the attempt's unique owner id (0.1.92, T2: it was `created`,
@@ -183,6 +198,7 @@
      *  attempt's. */
     function insertSwapIfAbsent(s, cond, cb) {
         var h = esc(norm(s.hash));
+        if (!residOk) return ensureResid(function (eS) { if (eS) return cb(eS, false); insertSwapIfAbsent(s, cond, cb); });
         var put = function (q) { write(q, function (eW) { getSwap(s.hash, function (eR, got) { cb(eW || eR || null, !eW && !eR && !!got && !!s.resId && got.resId === s.resId); }); }); };
         put("INSERT INTO `swaps` (`hash`,`role`,`direction`,`selltoken`,`sellamount`,`buytoken`,`buyamount`," +
             "`counterparty`,`status`,`contractid`,`mytimelock`,`mylegminima`,`created`,`updated`,`resid`) SELECT '" +

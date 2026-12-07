@@ -77,6 +77,15 @@
             });
         });
     });
+    // F4 (0.0.204): a forward is written once; queueing the same swap again never replaces it (a sent one stays sent)
+    (function () {
+        var H7 = '0x' + '77'.repeat(32), got = null;
+        kv[D.fwdKey(H7)] = JSON.stringify({ hash: AX.swapdb.norm(H7), kind: 'minima', to: 'MxG080CRJB1D4NHGRYGNF7Q52FK7023UM3FUUPVD1W1WCQZSA8MDQ25982N842G', status: 'sent', attempts: 1, txid: '0x' + 'dd'.repeat(32), ts: 1 });
+        D.queueForward(mds, H7, 'minima', 'MxG080CRJB1D4NHGRYGNF7Q52FK7023UM3FUUPVD1W1WCQZSA8MDQ25982N842G', function (e) { got = e; });
+        T.eq('F4: queueing a forward for a swap that already has one (sent) is refused, and the sent record stays sent',
+            [!!got, JSON.parse(kv[D.fwdKey(H7)]).status], [true, 'sent']);
+        delete kv[D.fwdKey(H7)];
+    })();
     // 0.0.167 (review, MINOR): 'sending' is saved (checked) BEFORE the send; a failed save sends nothing; a 'sending' record
     // this runtime did not start (Dexicon stopped mid-send) becomes 'review' — never sent again blindly
     (function () {
@@ -175,23 +184,41 @@
             B.scan = function (cb) { cb(new Error('no tip')); };
             live = null; hk.makerLive(function (ok) { live = ok; });
             T.eq('legHooks: a scan that fails proves nothing → not live', live, false);
+            // F5 (0.0.204): a scan that never answers is a "no" after MAKER_LIVE_MS; its late answer is ignored
+            var late = null, timers = [], realST = globalThis.setTimeout;
+            B.scan = function (cb) { late = cb; };
+            globalThis.setTimeout = function (fn, ms) { timers.push([fn, ms]); return timers.length; };
+            var hung = [];
+            try { hk.makerLive(function (ok, why) { hung.push([ok, why]); }); } finally { globalThis.setTimeout = realST; }
+            var t5 = timers.filter(function (x) { return x[1] === D.MAKER_LIVE_MS; })[0];
+            if (t5) t5[0]();
+            if (late) late(null, fresh);
+            T.eq('F5: a maker scan that never answers → not live after ' + (D.MAKER_LIVE_MS / 1000) + ' s, nothing locked, and its late answer is ignored',
+                [hung.length, hung[0] && hung[0][0], !!(hung[0] && /did not answer within 30 s/.test(hung[0][1]))], [1, false, true]);
 
             var t0 = Date.now(), driver = null, lines = [], fin = null;
-            EN.sweepSell = function (legs, hooksFor, say) { driver = { sell: true, n: legs.length, hooks: hooksFor(legs[0]), say: say }; };
-            EN.sweepBuy = function (legs, hooksFor, say) { driver = { sell: false, n: legs.length, hooks: hooksFor(legs[0]), say: say }; };
+            EN.sweepSell = function (legs, hooksFor, say, ended) { driver = { sell: true, n: legs.length, hooks: hooksFor(legs[0]), say: say, ended: ended }; };
+            EN.sweepBuy = function (legs, hooksFor, say, ended) { driver = { sell: false, n: legs.length, hooks: hooksFor(legs[0]), say: say, ended: ended }; };
+            // F4 (0.0.204): 'ee' is a take in ANOTHER window at the same moment (same role, direction, time): never this one's
             DBX.allSwaps = function (cb) { cb(null, [
-                { hash: 'aa', role: 'INITIATOR', direction: 'MINIMA_TO_ERC20', status: 'LOCKED', created: t0 + 5 },
-                { hash: 'bb', role: 'INITIATOR', direction: 'MINIMA_TO_ERC20', status: 'ERROR', created: t0 + 6 },
+                { hash: 'aa', role: 'INITIATOR', direction: 'MINIMA_TO_ERC20', status: 'LOCKED', created: t0 + 5, sellAmount: '100', sellToken: 'MINIMA', buyAmount: '1.9', buyToken: 'USDT' },
+                { hash: 'bb', role: 'INITIATOR', direction: 'MINIMA_TO_ERC20', status: 'STARTED', created: t0 + 6, sellAmount: '100', sellToken: 'MINIMA', buyAmount: '1.8', buyToken: 'USDT' },
                 { hash: 'cc', role: 'INITIATOR', direction: 'MINIMA_TO_ERC20', status: 'LOCKED', created: t0 - 60000 },
-                { hash: 'dd', role: 'RESPONDER', direction: 'MINIMA_TO_ERC20', status: 'LOCKED', created: t0 + 7 }]); };
+                { hash: 'dd', role: 'RESPONDER', direction: 'MINIMA_TO_ERC20', status: 'LOCKED', created: t0 + 7 },
+                { hash: 'ee', role: 'INITIATOR', direction: 'MINIMA_TO_ERC20', status: 'LOCKED', created: t0 + 8 }]); };
             var plan = { sell: true, legs: [{ maker: fresh['0xb1'], minima: '100', usdt: '1.9' }, { maker: fresh['0xb2'], minima: '100', usdt: '1.8' }] };
             D.selectMarket('mxusdt');
-            D.sweep(plan, 'minima', { me: 'ME', myPublicId: 'PUB' }, function (t) { lines.push(t); }, function (t, rows) { fin = [t, rows.map(function (r) { return r.hash; })]; });
+            var finRows = null;
+            D.sweep(plan, 'minima', { me: 'ME', myPublicId: 'PUB' }, function (t) { lines.push(t); }, function (t, rows) { finRows = rows; fin = [t, rows.map(function (r) { return r.hash + ':' + r.outcome; })]; });
             T.eq('sweep: a SELL plan goes to the engine\'s sweepSell with every part at once, its hooks per part, the route selected',
                 [driver.sell, driver.n, typeof driver.hooks.makerLive, driver.hooks.me, TR.active() === TR.MINIMA], [true, 2, 'function', 'ME', true]);
-            driver.say('Sweep in progress — part 1/2: locking…'); driver.say('Sweep finished — part 1/2: locked · part 2/2: locked');
-            T.eq('sweep: every line reaches the screen; at the end, only this take\'s own rows (not ERROR, not older, not a maker row)',
-                [lines.length, fin], [2, ['Sweep finished — part 1/2: locked · part 2/2: locked', ['aa']]]);
+            driver.say('Sweep in progress — part 1/2: locking…'); driver.say('Sweep finished — part 1/2: locked · part 2/2: MAY have locked · part 3/3: failed');
+            if (driver.ended) driver.ended([{ i: 0, outcome: 'locked', hash: '0xAA', note: '' }, { i: 1, outcome: 'unknown', hash: 'bb', note: 'POSTED' }, { i: 2, outcome: 'notsent', hash: 'ff', note: 'refused' }]);
+            T.eq('F4: at the end, exactly this take\'s parts, matched by the hash each part reports (never by time: another window\'s take at the same moment is not included), each with its outcome',
+                [lines.length, fin], [2, ['Sweep finished — part 1/2: locked · part 2/2: MAY have locked · part 3/3: failed', ['aa:locked', 'bb:unknown']]]);
+            T.eq('F6: the activity line says locked only for a locked part; an unknown one says it MAY have locked',
+                (finRows || []).map(D.partLine || function () { return ''; }), ['AtomiX: locked 100 MINIMA for 1.9 USDT — swap aa',
+                    'AtomiX: MAY have locked 100 MINIMA for 1.8 USDT (outcome unknown; its card stays open until the lock is found or refunded) — swap bb']);
             D.sweep({ sell: false, legs: plan.legs }, 'mxusdt', {}, function () {}, function () {});
             T.eq('sweep: a BUY plan goes to the engine\'s sweepBuy', [driver.sell, driver.n], [false, 2]);
         } finally { B.scan = keep.scan; EN.sweepSell = keep.ss; EN.sweepBuy = keep.sb; DBX.allSwaps = keep.all; D.selectMarket('mxusdt'); }

@@ -192,9 +192,15 @@
         var M = AX.mds, DB = AX.swapdb;
         cb = AX.flow.once(cb);
         usdtSerial(function (slot) {
-            slot.giveUp = function () { cb(gateErr('the USDT check took over ' + USDT_GATE_MAX_MS / 1000 + ' s and was given up; nothing was sent')); };
+            // F2 (0.1.93): a reservation written but never confirmed to its caller (given up while its write, read-back,
+            // clean-up or lease release hung) is cleaned up later by id, never left reserving USDT
+            slot.giveUp = function () {
+                if (slot.row && !slot.ok) orphan(slot.row);
+                cb(gateErr('the USDT check took over ' + USDT_GATE_MAX_MS / 1000 + ' s and was given up; nothing was sent'));
+            };
             // a step given up as hung never releases the lease: by then the next step of this context holds it
             var done = function (e) { if (slot.dead) return slot.release(), cb(e); M.usdtLockRelease(function () { slot.release(); cb(e); }); };
+            sweepOrphans(function () {
             M.usdtLockAcquire(USDT_GATE_MAX_MS, function (won) {
                 if (!won) return slot.release(), cb(gateErr('another AtomiX window is reserving USDT at this moment', 'busy'));
                 usdtCovers(o, needRaw, row.hash, function (short) {
@@ -204,24 +210,41 @@
                     // T2 (0.1.92): ownership is this unique id, never the timestamp (two contexts can mint one `created`)
                     // ponytail: Math.random ids, unique not secret (~100 bits); a CSPRNG id only if one is ever needed
                     row.resId = _now().toString(36) + '.' + Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12);
+                    slot.row = { hash: row.hash, resId: row.resId };
                     DB.insertSwapIfAbsent(row, M.usdtLockHeldSql(), function (eW, mine) {
                         // N1: no durable row of THIS attempt → no lock. T3 (0.1.92): the write may have committed even
                         // when its read-back failed, and a step given up has a stale check: either way the row of THIS
                         // reservation (and only it: the unique id) is removed before the caller hears "nothing sent".
                         var why = eW ? eW.message : !mine ? 'a row for this hashlock exists, or the reserve step lost its lease'
                             : slot.dead ? 'the USDT check took over ' + USDT_GATE_MAX_MS / 1000 + ' s and was given up' : '';
-                        if (!why) return done(null);
-                        DB.deleteSwapIf(row.hash, row.resId, function (eD) {
-                            done(gateErr('the USDT reservation was not made (' + why + ')' + (eD ? '; its row could not be removed (' + eD.message + ')' : '') + '; nothing was sent'));
+                        if (!why) {
+                            // F2: reserved. The caller hears it now; the lease is released after, so a release that hangs
+                            // can no longer turn a made reservation into "nothing sent" with its row left behind
+                            slot.ok = true; cb(null);
+                            return M.usdtLockRelease(function () { slot.release(); });
+                        }
+                        cleanup(slot.row, function (eD) {
+                            done(gateErr('the USDT reservation was not made (' + why + ')' + (eD ? '; its row could not be removed yet (' + eD.message + '), it is removed on the next reserve step' : '') + '; nothing was sent'));
                         });
                     });
                 });
             });
+            });
         });
+    }
+    /** F2: rows of reservations that were never confirmed, still to delete (by their unique id). Retried at the start of
+     *  every reserve step of this context until the delete succeeds. ponytail: in memory; after a restart such a row is
+     *  closed by settle's never-locked rule instead (it over-reserves meanwhile, never over-commits). */
+    var orphans = [];
+    function orphan(r) { if (!orphans.some(function (x) { return x.resId === r.resId; })) orphans.push(r); }
+    function cleanup(r, cb) { AX.swapdb.deleteSwapIf(r.hash, r.resId, function (eD) { if (eD) orphan(r); cb(eD || null); }); }
+    function sweepOrphans(cb) {
+        var list = orphans; orphans = [];
+        AX.flow.each(list, function (r, i, next) { cleanup(r, function () { next(); }); }, function () { cb(); });
     }
 
     AX.ethops = { make: make, contractId: EH.contractId, NET: EH.NET,
         ensureAllowance: ensureAllowance, MAX_UINT: MAX_UINT, reserveUsdt: reserveUsdt, USDT_GATE_MAX_MS: USDT_GATE_MAX_MS,
         _setNow: function (fn) { _now = fn; }, _resetApprovals: function () { approvePending = {}; },
-        _resetUsdtGate: function () { usdtQ = []; usdtHeld = null; } };
+        _resetUsdtGate: function () { usdtQ = []; usdtHeld = null; orphans = []; } };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

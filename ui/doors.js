@@ -192,7 +192,7 @@
         }, function (text) { PD.setStage(text); PD.paintNotice(); }, function (text, rows) {
             finish();
             rows.forEach(function (r) {
-                PD.appendActivity('AtomiX: locked ' + r.sellAmount + ' ' + r.sellToken + ' for ' + r.buyAmount + ' ' + r.buyToken + ' — swap ' + r.hash, Date.now());
+                PD.appendActivity(DR.partLine(r), Date.now());
                 if (to) queued(r.hash, p.sell ? 'usdt' : 'minima', to);
             });
             notice('AtomiX: ' + text + (rows.length ? ' — the service completes the swap.' : ''), rows.length ? 'posted' : 'error');

@@ -278,7 +278,7 @@
                     function landed(eLock, txpowid, refusal, nothingBuilt) {
                         // unknown outcome (lost reply, timeout, pending approval, exception, a txnpost that may have
                         // broadcast): the row stays open, as before
-                        if (eLock && !refusal) return cb(eLock);
+                        if (eLock && !refusal) { eLock.hash = sec.hash; return cb(eLock); }   // 0.1.93: which swap MAY have locked
                         if (eLock) {
                             if (pin) pin.sent = false;   // definitely not locked: nothing went out, the coins are free again
                             var said = nothingBuilt ? 'nothing was built: ' + refusal : 'the node refused the lock: ' + refusal;
@@ -374,7 +374,7 @@
                         if (late()) return closeUnsent(sec.hash, late(), function () { cb(nothingLocked(new Error(late()))); });
                         o.newContract(C.myMinimaPk, maker.eth, sec.hash, BigInt(timelock), token.address, sellRaw, reqRaw, !!otc, function (eNc, txhash) {
                             if (eNc && eNc.notSent) { eNc.nothingLocked = true; return closeUnsent(sec.hash, eNc.message, function () { cb(eNc); }); }
-                            if (eNc) { eNc.lockMaybeSent = true; return cb(eNc); }
+                            if (eNc) { eNc.lockMaybeSent = true; eNc.hash = sec.hash; return cb(eNc); }
                             DB.logEvent(sec.hash, DB.EV_STARTED, 'ETH:' + token.address, sellTokenAmount, txhash, function () { cb(null, sec.hash); });
                         }, notice ? late : null);
                         });
@@ -700,7 +700,7 @@
      * have) and the split's inputs are released when THIS sweep finishes; a part that sent nothing frees its coins at
      * once. A part whose lock MAY have gone out says so, and that its card stays open; it never reads "did not lock".
      */
-    function sweepSell(legs, hooksFor, say) {
+    function sweepSell(legs, hooksFor, say, ended) {
         var tok = TR.active().tokenId, label = TR.active().coinLabel, n = legs.length, held = [], finished = false;
         var parts = legs.map(function (leg, i) { return { i: i, leg: leg, need: H.maybeGrain(leg.minima, tok), st: 'pending', note: '' }; });
         function line(p) {
@@ -721,6 +721,7 @@
                 held.forEach(function (h) { if (pinned[h.id] === h.at) delete pinned[h.id]; });
             }
             say((open ? 'Sweep in progress — ' : 'Sweep finished — ') + parts.map(line).join(' · '));
+            if (!open && ended) ended(results(parts));
         }
         function lockPart(p, pick, change) {
             p.st = 'locking';
@@ -732,9 +733,10 @@
             var hooks = hooksFor(p.leg) || {};
             hooks.coins = pick;
             hooks.onNote = null;   // R8: the sweep's own line is the status; a single-swap message would hide the other parts
-            AX.engine.startLeg(p.leg.maker, 'USDT', true, p.leg.minima, p.leg.usdt, hooks, function (err) {
+            AX.engine.startLeg(p.leg.maker, 'USDT', true, p.leg.minima, p.leg.usdt, hooks, function (err, hash) {
                 if (pick.sent) held = held.concat(pick.ids.map(function (id) { return { id: id, at: at }; }));   // went out (or may have): held until this sweep finishes
                 else pick.ids.forEach(function (id) { if (pinned[id] === at) delete pinned[id]; });   // nothing went out: free them now
+                p.hash = err ? err.hash || '' : hash || '';
                 if (err) { p.st = pick.sent ? 'unknown' : 'failed'; p.note = err.message; } else p.st = 'locked';
                 report();
             });
@@ -779,8 +781,16 @@
      * gate. A part that cannot be told locks nothing, so the 0.1.80 "untold stops the rest" exception is gone: no part
      * ever stops another. say(text) names every part each time.
      */
+    /** 0.1.93 (fourth review F4/F6): a finished sweep's parts, for a host that acts on each one (Dexicon's forwards):
+     *  { i, outcome: 'locked' | 'unknown' (MAY have locked) | 'notsent', hash ('' when no swap was started), note }.
+     *  Matched by hash, never by time: another page's sweep can run at the same moment. */
+    function results(parts) {
+        return parts.map(function (p) {
+            return { i: p.i, outcome: p.st === 'locked' ? 'locked' : p.st === 'unknown' ? 'unknown' : 'notsent', hash: p.hash || '', note: p.st === 'locked' ? '' : p.note || '' };
+        });
+    }
     var NOTICE_COIN = '0.00001';   // MINIMA: each buy part's own notice coin (the notice costs AX.take.AMOUNT; the rest is change)
-    function sweepBuy(legs, hooksFor, say) {
+    function sweepBuy(legs, hooksFor, say, ended) {
         var n = legs.length, held = [], finished = false;
         var parts = legs.map(function (leg, i) { return { i: i, leg: leg, st: 'queued', note: '' }; });
         function line(p) {
@@ -797,6 +807,7 @@
                 held.forEach(function (h) { if (pinned[h.id] === h.at) delete pinned[h.id]; });
             }
             say((open ? 'Buy sweep in progress — ' : 'Buy sweep finished — ') + parts.map(line).join(' · '));
+            if (!open && ended) ended(results(parts));
         }
         function refuse(list, why) { list.forEach(function (p) { p.st = 'notstarted'; p.note = why; }); report(); }
         function startPart(p, pick, change) {
@@ -807,9 +818,10 @@
             var hooks = hooksFor(p.leg) || {};
             hooks.noticeCoin = pick;
             hooks.onNote = null;   // R8: the sweep's own line is the status; "✓ Buy started" would hide the other parts
-            AX.engine.startLeg(p.leg.maker, 'USDT', false, p.leg.minima, p.leg.usdt, hooks, function (err) {
+            AX.engine.startLeg(p.leg.maker, 'USDT', false, p.leg.minima, p.leg.usdt, hooks, function (err, hash) {
                 if (pick.sent) held = held.concat(pick.ids.map(function (id) { return { id: id, at: at }; }));   // its notice went out (or may have)
                 else pick.ids.forEach(function (id) { if (pinned[id] === at) delete pinned[id]; });
+                p.hash = err ? err.hash || '' : hash || '';
                 if (!err) p.st = 'locked';
                 else { p.st = err.lockMaybeSent ? 'unknown' : 'notstarted'; p.note = err.message; }
                 report();

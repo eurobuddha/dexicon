@@ -69,6 +69,23 @@
         if (!why) return null;
         var e = new Error(String(why)); e.notSent = true; e.expired = true; return e;
     }
+    /** F1 (0.1.93): the least price that replaces a tx priced gp in a pool: +12.5%, rounded up (0n: no floor). */
+    function bump(gp) { return typeof gp === 'bigint' && gp > 0n ? (gp * 1125n + 999n) / 1000n : 0n; }
+    /** F1: an unknown-outcome attempt with a deadline, in a context with timers: once its deadline has passed and no
+     *  send of this address is queued to take its nonce, a zero-value transfer to myself is sent instead (doSend fills
+     *  the nonce with it at the bumped price), so an expired lock does not wait for the next real send to be replaced.
+     *  Stops as soon as that attempt is resolved (st.unk is no longer it). */
+    var WATCH_MS = 30000;
+    function watchExpired(job, u) {
+        if (!u.authorize || typeof g.setTimeout !== 'function') return;
+        var s = slot(job.address);
+        g.setTimeout(function tick() {
+            if (s.st.unk !== u) return;
+            if (refused(u) && !s.busy && !s.q.length)
+                send(job.rpc, job.privHex, job.address, job.chainId, job.address, '0x', 0n, 21000n, function () {}, null);
+            g.setTimeout(tick, WATCH_MS);
+        }, WATCH_MS);
+    }
     function refusedByAll(e) {
         var r = e && e.rejectedByAll;
         if (!r || !r.length) return false;
@@ -130,7 +147,7 @@
     }
 
     function doSend(st, job, done) {
-        var rpc = job.rpc, alloc, newNext, newSync, no0 = refused(job);
+        var rpc = job.rpc, alloc, newNext, newSync, no0 = refused(job), floorGp = 0n, filling = null;
         if (no0) return done(no0);   // R2: it waited in the queue past its deadline
         rpc.getTransactionCount(job.address, function (e1, pendingBig) {
             if (e1) return done(notSent(e1));
@@ -147,7 +164,9 @@
             // of 0.1.84: re-broadcast hours later at its old gas price, the urgent tx signed above it could not mine). An
             // aged-out attempt's slot is then taken by the stale-nonce heal above (alloc = pending) at today's price: its
             // first failure is at least STALE_MS old, so syncAtMs (never moved past it by a failure) is too.
-            if (u && (pending > u.nonce || now - u.at >= STALE_MS)) st.unk = u = null;
+            // 0.1.93 (F1): an EXPIRED attempt is kept until its nonce is resolved by a replacement (below): "pending" past its
+            // nonce may be that very lock waiting in a pool, and age does not make it go away
+            if (u && !refused(u) && (pending > u.nonce || now - u.at >= STALE_MS)) st.unk = u = null;
             if (!u) return gate();
             // third review T1: an unknown attempt whose own deadline has passed (a taker's lock after the maker gave up
             // its notice) is NEVER broadcast again. Its nonce is filled by THIS send instead: signed at u.nonce, it either
@@ -171,8 +190,9 @@
                 ge.notSent = true; ge.gap = true;
                 done(ge);
             }, u.authorize ? function () { var no = refused(u); return no ? no.message : null; } : null);
-            /** T1: sign this send at the expired attempt's nonce (see above). */
-            function fill() { alloc = u.nonce; newNext = Math.max(st.next, u.nonce + 1); gate(); }
+            /** T1: sign this send at the expired attempt's nonce (see above). F1 (0.1.93): at a price that replaces it in any
+             *  pool: at least its own price + 12.5%, rounded up (geth asks +10%, others up to +12.5%). */
+            function fill() { alloc = u.nonce; newNext = Math.max(st.next, u.nonce + 1); floorGp = bump(u.gp); filling = u; gate(); }
             /** The re-broadcast attempt is in a pool (or its slot is spent): this send signs strictly above it. */
             function above() {
                 if (alloc <= u.nonce) { alloc = u.nonce + 1; newNext = alloc + 1; }
@@ -205,10 +225,12 @@
                 if (e2) return done(notSent(e2));
                 rpc.baseFeePerGasOrZero(function (_e3, baseFee) {
                     var gp = priced(gp0, baseFee);
+                    if (gp < floorGp) gp = floorGp;   // F1: a replacement pays the bump
                     if (gp <= MAX_GAS_PRICE_WEI) return sign(gp);
                     // One endpoint's word is not enough to refuse a claim/refund near its deadline, nor to sign an
                     // absurd fee: ask two OTHER endpoints of the fallback list and take the median of the three.
                     requote(rpc, gp, function (median, quotes) {
+                        if (median !== null && median < floorGp) median = floorGp;
                         if (median !== null && median <= MAX_GAS_PRICE_WEI) return sign(median);
                         var fe = new Error('ETH_FEE_REFUSED: the Ethereum RPC quoted a gas price of ' + gp.toString() + ' wei'
                             + (quotes ? ' (median with two other endpoints ' + median.toString() + ' wei; quotes ' + quotes + ')' : ' and no two other endpoints answered a re-quote')
@@ -226,7 +248,7 @@
             /** T1: this send took the unknown attempt's nonce (accepted, or the slot is taken): that attempt is settled. */
             function forgetUnk() { if (st.unk && st.unk.nonce === alloc) st.unk = null; }
             function sign(gp) {
-                var raw, no1 = refused(job);
+                var raw, no1 = refused(job), gpSigned = gp;
                 if (no1) return done(no1);   // R2: nothing signed; the slot alloc stays free (st.next is untouched)
                 try {
                     raw = AX.eth.signLegacyTx(
@@ -252,6 +274,15 @@
                             if (e4 && refusedByAll(e4)) {
                                 // refused everywhere: nothing went out. A taken slot (another instance's tx, or a lagging
                                 // "pending" read) is skipped from now on instead of being refused again until the heal.
+                                if (filling && st.unk === filling) {
+                                    // F1: the replacement of an expired attempt was refused. "nonce too low" = that nonce is
+                                    // MINED (the expired lock or another tx): forget it and send this job normally, now.
+                                    // Underpriced (or any other refusal) = it still waits in a pool: keep it, and price the
+                                    // next replacement above this one; nothing of this job went out.
+                                    if (e4.rejectedByAll.some(function (m) { return /nonce too low/i.test(m); })) { st.unk = null; return doSend(st, job, done); }
+                                    if (e4.rejectedByAll.some(function (m) { return /underpriced/i.test(m); }) && gpSigned > filling.gp) filling.gp = gpSigned;
+                                    return done(notSent(e4));
+                                }
                                 if (e4.rejectedByAll.some(function (m) { return SLOT_TAKEN.test(m); })) { skip(alloc); forgetUnk(); }
                                 return done(notSent(e4));
                             }
@@ -261,7 +292,8 @@
                                 // keep the bytes: the next send re-broadcasts them first (an older unknown below this one was
                                 // accepted on its own re-broadcast, or this send would not have been signed); and remember the
                                 // call, so a retry of it is answered with this tx instead of a second one (0.1.85)
-                                st.unk = { nonce: alloc, raw: raw, at: _now(), to: job.to, data: job.data, value: job.value, authorize: job.authorize };
+                                st.unk = { nonce: alloc, raw: raw, at: _now(), to: job.to, data: job.data, value: job.value, authorize: job.authorize, gp: gpSigned };
+                                watchExpired(job, st.unk);
                                 if (eu.txHash) st.tried.push({ hash: eu.txHash, to: job.to, data: job.data, value: job.value, at: st.unk.at });
                                 return done(eu);
                             }

@@ -29,7 +29,14 @@
     // with the plain-language reason as its note, when a swap is finalised as lost (settle.finalizeMinimaLost /
     // finalizeEthLost). 2026-09-15: such a row read "claiming" for two days.
     var EV_LOST = 'SWAP_LOST';
-    var EV_NEVER_LOCKED = 'ETH_NEVER_LOCKED';   // my own ETH lock never landed: two endpoints showed no contract past timelock + 1h (note = evidence); native SwapDb
+    // my own lock never landed (note = evidence; native SwapDb): ETH — two endpoints showed no contract past timelock + 1h
+    // (token 'ETH'); Minima (0.1.78, token 'minima') — the node refused the send, or two deep reads of both HTLC addresses
+    // showed no coin past timelock + 72 blocks. The name predates the Minima use and is kept (stored rows, native parity).
+    var EV_NEVER_LOCKED = 'ETH_NEVER_LOCKED';
+    // 0.1.83: a responder's USDT counter-leg broadcast whose answer was lost (it MAY be on chain): token 'ETH:<usdt>',
+    // amount = the nonce it was signed with, note = its tx hash. The row stays (it dedups a second lock) until the
+    // contract reads back (CPTXN_SENT) or two endpoints prove the nonce used with no contract (re-lock / never locked).
+    var EV_CPTRY = 'CPTXN_TRY';
     // Swap-status visibility (native 0.1.84 SwapDb, SAME strings). Live 2026-10-26: a maker declined a buy in
     // silence and the taker saw "started" for two hours. None of these gates anything — display + dedupe only.
     var EV_TAKE_SENT = 'TAKE_SENT';        // taker: buy handshake sent (note = maker comms id)
@@ -139,7 +146,7 @@
      *  Activity cards need them for every shown swap; one SELECT beats one getEvents per row per refresh. */
     function statusEvents(cb) {
         read("SELECT `hash`,`event`,`txnhash`,`eventdate` FROM `events` WHERE `event` IN ('" + [EV_STARTED, EV_TAKE_SENT,
-            EV_MAKER_NOTICE, EV_TIMEOUT, EV_REFUND_SENT].join("','") + "') ORDER BY `eventdate` DESC", function (e, rs) {
+            EV_MAKER_NOTICE, EV_TIMEOUT, EV_REFUND_SENT, EV_NEVER_LOCKED].join("','") + "') ORDER BY `eventdate` DESC", function (e, rs) {
             var out = {};
             rs.forEach(function (r) { var k = norm(r.HASH); (out[k] = out[k] || []).push({ event: r.EVENT, note: r.TXNHASH, date: Number(r.EVENTDATE) }); });
             cb(e, out);
@@ -168,6 +175,20 @@
             esc(s.buyToken) + "','" + esc(s.buyAmount) + "','" + esc(s.counterparty) + "','" + esc(s.status) + "','" + esc(s.contractId) + "'," +
             num(s.myTimelock) + "," + (s.myLegIsMinima ? 1 : 0) + "," + num(s.created) + "," + now() + ")", cb);
     }
+    /** Re-review N3 (0.1.91): a reservation row is only ever INSERTED, never written over: one statement that writes
+     *  nothing when a row for this hash exists (another attempt owns it) or, with cond (mdsw.usdtLockHeldSql), when this
+     *  context no longer holds the USDT lease. s.created is the attempt's generation: the row is read back, and
+     *  cb(err, mine) says whether the row stored is THIS attempt's. */
+    function insertSwapIfAbsent(s, cond, cb) {
+        var h = esc(norm(s.hash));
+        var put = function (q) { write(q, function (eW) { getSwap(s.hash, function (eR, got) { cb(eW || eR || null, !eW && !eR && !!got && Number(got.created) === Number(s.created)); }); }); };
+        put("INSERT INTO `swaps` (`hash`,`role`,`direction`,`selltoken`,`sellamount`,`buytoken`,`buyamount`," +
+            "`counterparty`,`status`,`contractid`,`mytimelock`,`mylegminima`,`created`,`updated`) SELECT '" +
+            h + "','" + esc(s.role) + "','" + esc(s.direction) + "','" + esc(s.sellToken) + "','" + esc(s.sellAmount) + "','" +
+            esc(s.buyToken) + "','" + esc(s.buyAmount) + "','" + esc(s.counterparty) + "','" + esc(s.status) + "','" + esc(s.contractId) + "'," +
+            num(s.myTimelock) + "," + (s.myLegIsMinima ? 1 : 0) + "," + num(s.created) + "," + now() +
+            " WHERE NOT EXISTS (SELECT 1 FROM `swaps` WHERE `hash`='" + h + "')" + (cond || ''));
+    }
     /**
      * Remember the coin WE locked, the first time the engine sees it on-chain.
      *
@@ -193,7 +214,8 @@
         if (!hash) return cb(null, null);
         read("SELECT `mycoinid`,`mycoinamount`,`mycointoken`,`mycoinowner`,`mytimelock` FROM `swaps` WHERE `hash`='" +
             esc(norm(hash)) + "' LIMIT 1", function (e, rs) {
-            if (e || !rs.length || !rs[0].MYCOINID) return cb(null, null);
+            if (e) return cb(e, null);   // 0.1.78: a failed read is not "never recorded" (the never-locked rule needs the difference)
+            if (!rs.length || !rs[0].MYCOINID) return cb(null, null);
             var r = rs[0];
             cb(null, {
                 coinid: r.MYCOINID,
@@ -234,6 +256,8 @@
     /** Remove a swap row — release a record-before-broadcast reservation whose lock PROVABLY never broadcast. Never
      *  call for a lock that may have landed. */
     function deleteSwap(hash, cb) { write("DELETE FROM `swaps` WHERE `hash`='" + esc(norm(hash)) + "'", cb); }
+    /** Re-review N3 (0.1.91): delete the row only while it is still generation `created` (compare-and-delete). */
+    function deleteSwapIf(hash, created, cb) { write("DELETE FROM `swaps` WHERE `hash`='" + esc(norm(hash)) + "' AND `created`=" + num(created), cb); }
     function allSwaps(cb) {
         read("SELECT * FROM `swaps` ORDER BY `created` DESC", function (e, rs) { cb(e, e ? [] : rs.map(readSwap)); });
     }
@@ -299,7 +323,7 @@
     AX.swapdb = {
         EV_MINIMA_CLAIM_SUBMITTED: EV_MINIMA_CLAIM_SUBMITTED, EV_SECRET_OUT: EV_SECRET_OUT, EV_MINIMA_REFUND_SUBMITTED: EV_MINIMA_REFUND_SUBMITTED,
         EV_MINIMA_CLAIM_FAILED: EV_MINIMA_CLAIM_FAILED, EV_MINIMA_REFUND_FAILED: EV_MINIMA_REFUND_FAILED,
-        EV_LOST: EV_LOST, EV_NEVER_LOCKED: EV_NEVER_LOCKED,
+        EV_LOST: EV_LOST, EV_NEVER_LOCKED: EV_NEVER_LOCKED, EV_CPTRY: EV_CPTRY,
         EV_TAKE_SENT: EV_TAKE_SENT, EV_MAKER_NOTICE: EV_MAKER_NOTICE, EV_DECLINED: EV_DECLINED, EV_TIMEOUT: EV_TIMEOUT, EV_REFUND_SENT: EV_REFUND_SENT,
         EV_STARTED: EV_STARTED, EV_CPSENT: EV_CPSENT, EV_COLLECT: EV_COLLECT, EV_EXPIRED: EV_EXPIRED, EV_MISMATCH: EV_MISMATCH,
         ST_STARTED: ST_STARTED, ST_LOCKED: ST_LOCKED, ST_CLAIMING: ST_CLAIMING, ST_COMPLETE: ST_COMPLETE, ST_REFUNDED: ST_REFUNDED, ST_ERROR: ST_ERROR,
@@ -308,9 +332,9 @@
         insertSecret: insertSecret, getSecret: getSecret,
         logEvent: logEvent, hasEvent: hasEvent, getEvents: getEvents, statusEvents: statusEvents,
         insertMyHtlc: insertMyHtlc, getRequest: getRequest,
-        upsertSwap: upsertSwap, setSwapStatus: setSwapStatus, setSwapContractId: setSwapContractId,
+        upsertSwap: upsertSwap, insertSwapIfAbsent: insertSwapIfAbsent, setSwapStatus: setSwapStatus, setSwapContractId: setSwapContractId,
         rememberLockCoin: rememberLockCoin, rememberedLockCoin: rememberedLockCoin,
-        getSwap: getSwap, deleteSwap: deleteSwap, allSwaps: allSwaps, activeHashes: activeHashes,
+        getSwap: getSwap, deleteSwap: deleteSwap, deleteSwapIf: deleteSwapIf, allSwaps: allSwaps, activeHashes: activeHashes,
         upsertOpenTrade: upsertOpenTrade, openTrades: openTrades, tradeByHash: tradeByHash, markTradeExecuted: markTradeExecuted,
         markTradeRefunded: markTradeRefunded, recentTrades: recentTrades, executedTrades: executedTrades
     };

@@ -1,7 +1,8 @@
 /**
  * orderbook — port of native swap/SwapOrderBook.java + the MainActivity routing (bestMakers/aggSide quote helpers).
  * Publishes/scans the shared on-chain order book (Ed25519-signed 1-nano coins at the currency's sentinel),
- * freshest-per-signer, tombstone-aware, largest-cap-first at equal price. Attaches to AX.book.
+ * freshest-per-signer, tombstone-aware, age-limited (a maker that stopped re-publishing drops out), largest-cap-first
+ * at equal price. Attaches to AX.book.
  * Requires AX.mds, AX.identity, AX.sodium, AX.hex, AX.order, AX.trading, AX.htlc, AX.flow.
  */
 (function (g) {
@@ -9,7 +10,7 @@
     var AX = g.AX = g.AX || {};
     var M = AX.mds, ID = AX.identity, S = AX.sodium, H = AX.hex, O = AX.order, TR = AX.trading;
 
-    var SCAN_DEPTH = Math.floor(3600 / 50);   // 72 blocks (~1h)
+    var SCAN_DEPTH = Math.floor(3600 / 50);   // 72 blocks (~1h): reaches past the longest live window (60 blocks, legacy, 0.1.81)
     var SYM = O.SYM;
 
     function sentinel() { return TR.active().orderBookAddr; }
@@ -19,7 +20,10 @@
     function publish(me, order, cb) {
         order.ts = nowMs();
         order.cid = me.publicId();
+        order.ka = O.KEEPALIVE_SECS;   // 0.1.76: the cadence this maker promises; takers drop the order once it lapses
         order.asksNeedHtlc13 = !!AX.htlc.ETH_FIRST_PAUSED;   // review 7 Nov (HTLC v1.3): asks go out as bal.m13, v1.3 takers only
+        // 0.1.83: clean decimal prices, in place, so the order the maker keeps answering against IS the one signed here
+        O.cleanPrices(order);
         var msg = H.utf8(O.canonicalJson(order));
         var sig = S.signDetached(msg, me.signSk);
         var state = { '1': '0x' + H.to(me.signPk), '2': '0x' + H.to(sig), '99': '0x' + H.to(msg) };
@@ -36,20 +40,44 @@
     }
 
     // ---------- scan + verify ----------
-    /** scan(cb(err, bookMap)) — bookMap: signerPk(0x…) → freshest verified Order. */
+    /** scan(cb(err, bookMap)) — bookMap: signerPk(0x…) → freshest verified Order, only while it is live (buildBook).
+     *  The chain tip is read right AFTER the coins, in the same scan: every coin in that answer was created at or before
+     *  it, so an age can come out too old, never too young. No tip → cb(err) (the caller keeps its last book; the
+     *  take-time check refuses). */
     function scan(cb) {
         var addr = sentinel();
         M.cmd('coinnotify action:add address:' + addr, function () {
             M.cmd('coins order:desc depth:' + SCAN_DEPTH + ' address:' + addr, function (r) {
                 var coins = (r && r.response instanceof Array) ? r.response : [];
-                var book = {};
-                for (var i = 0; i < coins.length; i++) {
-                    var o = verifyCoin(coins[i]);
-                    if (o) mergeFreshest(book, o);
-                }
-                cb(null, book);
+                AX.htlc.currentBlock(function (eB, tip) {
+                    if (eB || !(tip > 0)) return cb(eB || new Error('the chain tip could not be read'));
+                    cb(null, buildBook(coins, tip));
+                });
             });
         });
+    }
+
+    /** The ONE place the taker's book is built (Market rows, best-maker quote, sweep planner and the take-time
+     *  makerLive all read it). The freshest order per signer is picked over every coin first, and only then is that
+     *  order's age tested: a maker's newest order decides, so an older live order can never resurface because the
+     *  newer one (a tombstone, or a shorter `ka`) aged out first. o.age = tip - the coin's created block. */
+    function buildBook(coins, tip) {
+        var all = {}, book = {}, pk;
+        for (var i = 0; i < coins.length; i++) {
+            var o = verifyCoin(coins[i]);
+            if (!o) continue;
+            o.age = Math.max(0, tip - Number(coins[i].created));   // NaN (no created block) stays NaN: not live
+            mergeFreshest(all, o);
+        }
+        for (pk in all) if (O.isFresh(all[pk])) book[pk] = all[pk];
+        return book;
+    }
+
+    /** "maker last seen ~7 min ago" for a scanned order ('' when it carries no age). */
+    function seenText(o) {
+        if (!o || !(o.age >= 0)) return '';
+        if (o.age === 0) return 'maker last seen in the latest block';
+        return 'maker last seen ~' + Math.round(o.age * O.BLOCK_SECS / 60) + ' min ago (' + o.age + (o.age === 1 ? ' block)' : ' blocks)');
     }
 
     /** Recover signer from state[1], verify the detached Ed25519 sig over state[99], parse the order. */
@@ -96,6 +124,43 @@
     function makerLive(cur, sell) {
         if (!cur) return false;
         return (sell ? O.effectiveBids(cur, SYM) : O.effectiveAsks(cur, SYM)).length > 0;
+    }
+
+    /** 0.1.89 (owner, 7 Dec 2026): just before a part locks, does maker order `o` STILL take it at its price and size?
+     *  sell (I sell coins into a bid): some bid pays at least what I asked — usdt <= minima × price — and takes minima
+     *  (size and the maker's balance, levelCap). buy (I buy from an ask): some ask sells minima for at most what I pay —
+     *  usdt >= minima × price. Levels as every taker path reads them (effectiveBids/Asks: enabled, at least $5). The
+     *  price test is exact (AX.dec); a price that is not a plain decimal falls back to the float product, as the
+     *  responder's gate does. null = it does; otherwise why it does not, in the trader's terms.
+     *  R3 (review of 0.1.89): judged on the amount the lock will actually carry (a sell's coin amount: htlc.maybeGrain; a
+     *  buy's requestAmount: grain6) against the responder's own acceptance rules (sellFit/buyFit): the pair's minimum
+     *  trade size (recv/give < min → declined, the same float compare) and the smallest swap (order.meetsTakeMin). */
+    var PLAIN = /^[0-9]+(\.[0-9]+)?$/;
+    function levelCovers(o, sell, minima, usdt) {
+        if (!o) return 'the maker is no longer in the book';
+        var lv, D = AX.dec, label = TR.active().coinLabel, q = String(minima);
+        // total: a hook that throws inside the book scan's callback would never answer and hang the part
+        try { lv = sell ? O.effectiveBids(o, SYM) : O.effectiveAsks(o, SYM); } catch (e) { lv = []; }
+        if (!lv.length) return 'the maker no longer ' + (sell ? 'buys' : 'sells') + ' ' + label;
+        try { q = sell ? (AX.htlc && AX.htlc.maybeGrain ? String(AX.htlc.maybeGrain(q, TR.active().tokenId)) : q) : D.grain6(q); } catch (e) { q = String(minima); }
+        var pr = o.pairs && o.pairs[SYM], min = pr ? Number(pr.min) || 0 : 0;
+        if (isFinite(min) && min > 0 && Number(q) < min) return 'the maker takes at least ' + min + ' ' + label + ' in one swap (this part: ' + q + ' ' + label + ')';
+        try { if (!O.meetsTakeMin(usdt)) return 'this part (' + usdt + ' USDT) is under the smallest swap the maker answers'; } catch (e) { return 'this part\'s USDT amount (' + usdt + ') is not valid'; }
+        minima = q;
+        var m = Number(minima), best = null;
+        for (var i = 0; i < lv.length; i++) {
+            var l = lv[i], p = String(l.p), cap = levelCap(o, l, sell);
+            if (!(m > 0) || m > cap * (1 + 1e-12)) continue;
+            var ok;
+            if (PLAIN.test(p) && PLAIN.test(String(minima)) && PLAIN.test(String(usdt))) {
+                var d = D.sub(D.mulFloor(minima, p, 30), usdt);   // minima × price − usdt, exact (30 dp holds any 18 dp × 12 dp)
+                ok = sell ? d.charAt(0) !== '-' : (d.charAt(0) === '-' || !/[1-9]/.test(d));
+            } else ok = sell ? Number(usdt) <= m * l.p : Number(usdt) >= m * l.p;
+            if (ok) return null;
+            if (!best || (sell ? l.p > best.p : l.p < best.p)) best = l;
+        }
+        return best ? 'the maker\'s price moved: its best ' + (sell ? 'bid' : 'ask') + ' that takes ' + minima + ' is now ' + best.p + ' (this part: ' + usdt + ' USDT for ' + minima + ')'
+            : 'the maker\'s levels no longer take ' + minima + ' ' + TR.active().coinLabel + ' in one swap';
     }
 
     // ---------- quote (native bestMakers): best non-own bid/ask across the book, deepest-first at equal price ----
@@ -145,8 +210,9 @@
 
     AX.book = {
         SCAN_DEPTH: SCAN_DEPTH, sentinel: sentinel,
-        publish: publish, publishFresh: publishFresh, scan: scan, verifyCoin: verifyCoin, mergeFreshest: mergeFreshest,
-        levelCap: levelCap, pxKey: pxKey, compareForFill: compareForFill, makerLive: makerLive,
+        publish: publish, publishFresh: publishFresh, scan: scan, buildBook: buildBook, seenText: seenText,
+        verifyCoin: verifyCoin, mergeFreshest: mergeFreshest,
+        levelCap: levelCap, levelCovers: levelCovers, pxKey: pxKey, compareForFill: compareForFill, makerLive: makerLive,
         bestMakers: bestMakers, aggSide: aggSide, isMine: isMine, signerFromId: signerFromId
     };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

@@ -401,37 +401,44 @@
         });
     }
 
+    /** 0.1.89 (owner, 7 Dec 2026): every claim/refund receipt that is due is confirmed in the same pass, oldest first, at
+     *  most CONFIRM_PER_PASS (before: only the single oldest per pass, so the cards of a sweep that settled together on
+     *  chain turned complete one per block, over 5-9 minutes). Status only, no money moves; status first, then event. */
+    var CONFIRM_PER_PASS = 8;
     function confirmPendingMinima(done) {
         DB.allSwaps(function (err, swaps) {
             if (err) return done();
-            var selected = null, oldest = Infinity;
+            var due = [];
             F.each(swaps || [], function (s, i, next) {
                 if (!s || s.status === DB.ST_COMPLETE || s.status === DB.ST_REFUNDED) return next();
                 DB.getEvents(s.hash, function (e, events) {
                     (events || []).forEach(function (r) {
                         if (r.event !== DB.EV_MINIMA_CLAIM_SUBMITTED && r.event !== DB.EV_MINIMA_REFUND_SUBMITTED) return;
                         if (!/^0x[0-9a-f]{64}$/i.test(String(r.note))) return;
-                        var key = 'receiptM:' + r.note, at = ethAttempt[key] || 0;
-                        if (ethRetryDue(key) && at < oldest) { oldest = at; selected = { hash: s.hash, receipt: r, key: key }; }
+                        var key = 'receiptM:' + r.note;
+                        if (ethRetryDue(key)) due.push({ hash: s.hash, receipt: r, key: key, at: ethAttempt[key] || 0 });
                     });
                     next();
                 });
             }, function () {
-                if (!selected) return done();
-                var r = selected.receipt, hash = selected.hash, refund = r.event === DB.EV_MINIMA_REFUND_SUBMITTED;
-                markEthAttempt(selected.key);
-                H.confirmationDepth(r.note, function (e, depth) {
-                    if (e || depth < 2) return done();
-                    DB.getSwap(hash, function (eS, s) {
-                        if (eS || !s || s.status === DB.ST_COMPLETE || s.status === DB.ST_REFUNDED) return done();
-                        DB.setSwapStatus(hash, refund ? DB.ST_REFUNDED : DB.ST_COMPLETE, function (eW) {
-                            if (eW) return done();
-                            DB.logEvent(hash, refund ? DB.EV_EXPIRED : DB.EV_COLLECT, 'minima', r.amount, r.note, function () {
-                                delete ethAttempt[(refund ? 'refundM:' : 'claimM:') + hash];
-                                notify(refund ? 'Swap refunded' : 'Swap complete', (refund ? 'Reclaimed ' : 'Claimed ') + r.amount + ' ' + TR.labelForToken(r.token) + ' — confirmed on-chain');
-                                onChanged(); done();
-                            });
-                        });
+                due.sort(function (x, y) { return x.at - y.at; });
+                F.each(due.slice(0, CONFIRM_PER_PASS), function (d, i, next) { confirmReceipt(d, next); }, function () { done(); });
+            });
+        });
+    }
+    function confirmReceipt(selected, done) {
+        var r = selected.receipt, hash = selected.hash, refund = r.event === DB.EV_MINIMA_REFUND_SUBMITTED;
+        markEthAttempt(selected.key);
+        H.confirmationDepth(r.note, function (e, depth) {
+            if (e || depth < 2) return done();
+            DB.getSwap(hash, function (eS, s) {
+                if (eS || !s || s.status === DB.ST_COMPLETE || s.status === DB.ST_REFUNDED) return done();
+                DB.setSwapStatus(hash, refund ? DB.ST_REFUNDED : DB.ST_COMPLETE, function (eW) {
+                    if (eW) return done();
+                    DB.logEvent(hash, refund ? DB.EV_EXPIRED : DB.EV_COLLECT, 'minima', r.amount, r.note, function () {
+                        delete ethAttempt[(refund ? 'refundM:' : 'claimM:') + hash];
+                        notify(refund ? 'Swap refunded' : 'Swap complete', (refund ? 'Reclaimed ' : 'Claimed ') + r.amount + ' ' + TR.labelForToken(r.token) + ' — confirmed on-chain');
+                        onChanged(); done();
                     });
                 });
             });
@@ -442,7 +449,7 @@
     function runEthChecks(block, done) {
         DB.allSwaps(function (e, all) {
             if (e) return done();
-            F.each(activeSwaps(all || []), function (s, i, next) { checkEthContractFor(s, next); }, done);
+            F.each(activeSwaps(all || []), function (s, i, next) { checkEthContractFor(s, next, block); }, done);
         });
     }
 
@@ -463,11 +470,11 @@
         cb();
     }
 
-    function checkEthContractFor(swap, next) {
+    function checkEthContractFor(swap, next, block) {
         var hash = swap.hash, cid = EO.contractId(hash);
         ops().getContract(cid, function (e, gc) {
             if (e) return next();
-            if (!gc) return finalizeIfNeverLocked(swap, next);   // the ETH leg isn't locked (yet?)
+            if (!gc) return finalizeIfNeverLocked(swap, next, block);   // the ETH leg isn't locked (yet?)
             harvestEthPreimage(hash, gc, function () { checkEthContractBody(swap, hash, cid, gc, next); });
         });
     }
@@ -528,8 +535,9 @@
      *  Once chain time is past my timelock + 1h, neverLockedEvidence must hold on TWO independent built-in endpoints;
      *  only then is the row finalized: the ETH_NEVER_LOCKED evidence event FIRST, then ERROR. Any read failure or
      *  disagreement leaves it as it is; the next endpoint pair is tried after the retry window. */
-    function finalizeIfNeverLocked(s, next) {
-        if (!s || s.myLegIsMinima || !(Number(s.myTimelock) > 0) || !ownEthLockPending(s.status)) return next();
+    function finalizeIfNeverLocked(s, next, block) {
+        if (s && s.myLegIsMinima) return finalizeMinimaNeverLocked(s, block, next);
+        if (!s || !(Number(s.myTimelock) > 0) || !ownEthLockPending(s.status)) return next();
         var notBefore = Number(s.myTimelock) + NEVER_LOCKED_MARGIN_SECS, key = 'neverLocked:' + s.hash;
         if (nowUnix() <= notBefore || !ethRetryDue(key)) return next();
         markEthAttempt(key);
@@ -557,14 +565,77 @@
         });
     }
 
-    /** The tx hash of my own Ethereum lock: EV_STARTED (initiator) or EV_CPSENT (responder) on an "ETH:" token.
+    /**
+     * 0.1.78 — the Minima twin of the rule above, for a SELL row (INITIATOR, MINIMA_TO_ERC20, my leg on Minima) whose lock
+     * never existed. Rows + secrets are recorded BEFORE the lock is sent (a lost reply must stay claimable/refundable), so
+     * a lock the node refused left a card "waiting for the maker" forever (live 30 Nov 2026, 14:49 UTC: "Insufficient
+     * funds.. you only have 95.68826522 require:110.092292"). engine.startSell now closes a DEFINITE refusal at once;
+     * this clears the rows that were left before that, and any whose reply was lost. Chain evidence only. ALL must hold:
+     *   - status STARTED (any later status means a counter-leg or claim was seen), and the ETH counter-leg contract for
+     *     the hash reads back as absent (the caller's getContract returned no error and no contract);
+     *   - the chain tip is past my own timelock + NEVER_LOCKED_MARGIN_BLOCKS (72 = the ETH rule's 1 h at 50 s/block), and
+     *     the lock's creation block (timelock - TIMELOCK_BLOCKS) is still inside the deep scan's reach
+     *     (REFUND_SCAN_DEPTH - SCAN_REACH_SPARE): past it an unspent lock would be invisible, so absence proves nothing;
+     *   - its events hold nothing but MAKER_TIMEOUT: no HTLC_STARTED (the send returned success or a pending/approval
+     *     reply), no claim / refund / collect / secret-out / mismatch / lost / notice — any trace that a lock existed;
+     *   - no lock coin was ever remembered for it (rememberLockCoin, the record a refund uses after the coin ages out);
+     *   - TWO deep reads of BOTH HTLC addresses (v1.2 and v1.3, coinage 0), at two different tips at least one retry
+     *     window apart, each return no coin at all carrying the hash.
+     * Any read failure or malformed reply, at any step, leaves the row as it is. Evidence event FIRST (EV_NEVER_LOCKED,
+     * token minima), then ERROR. An ERROR row is still in the refund sweep, so even a misjudged row is refunded. One
+     * check per hash per ETH_RETRY_SECS, as the ETH rule.
+     */
+    var NEVER_LOCKED_MARGIN_BLOCKS = NEVER_LOCKED_MARGIN_SECS / H.MINIMA_BLOCK_TIME, SCAN_REACH_SPARE = 24, firstEmptyRead = {};
+    function finalizeMinimaNeverLocked(s, block, next) {
+        var tl = Number(s.myTimelock), created = tl - Number(H.TIMELOCK_BLOCKS), key = 'neverLockedM:' + s.hash;
+        if (s.role !== 'INITIATOR' || s.direction !== 'MINIMA_TO_ERC20' || s.status !== DB.ST_STARTED || !(tl > 0) || !(block > 0)) return next();
+        if (block <= tl + NEVER_LOCKED_MARGIN_BLOCKS || block - created >= REFUND_SCAN_DEPTH - SCAN_REACH_SPARE) return next();
+        if (!ethRetryDue(key)) return next();
+        markEthAttempt(key);
+        var h = '0x' + DB.norm(s.hash);
+        function mark(evidence) {
+            DB.getSwap(s.hash, function (eG, cur) {
+                if (eG || !cur || cur.status !== DB.ST_STARTED) return next();
+                function setError() {
+                    DB.setSwapStatus(s.hash, DB.ST_ERROR, function () {
+                        delete firstEmptyRead[key];
+                        log('[AtomiX] swap ' + h + ': Minima lock never existed — ' + evidence);
+                        onChanged(); next();
+                    });
+                }
+                if (evidence === 'recorded') return setError();
+                DB.logEvent(s.hash, DB.EV_NEVER_LOCKED, 'minima', s.sellAmount, evidence, function (eL) { if (eL) return next(); setError(); });
+            });
+        }
+        DB.getEvents(s.hash, function (eE, evs) {
+            if (eE || !Array.isArray(evs)) return next();
+            if (evs.some(function (r) { return r.event === DB.EV_NEVER_LOCKED; })) return mark('recorded');   // evidence written, status lost
+            if (evs.some(function (r) { return r.event !== DB.EV_TIMEOUT; })) return next();
+            DB.rememberedLockCoin(s.hash, function (eR, recorded) {
+                if (eR || recorded) return next();
+                H.scanByHashDeep(s.hash, 0, REFUND_SCAN_DEPTH, function (eS, coins) {
+                    if (eS || !Array.isArray(coins)) { delete firstEmptyRead[key]; return next(); }
+                    if (coins.some(function (c) { return c && sameHash(H.stateAt(c, 5), s.hash); })) { delete firstEmptyRead[key]; return next(); }
+                    var first = firstEmptyRead[key];
+                    if (!(first > 0) || !(block > first)) { firstEmptyRead[key] = block; return next(); }   // the second read decides
+                    mark('nothing was ever locked: no coin for hashlock ' + h + ' at either HTLC address (' + H.ADDRESS + ', ' + H.ADDRESS_V13
+                        + ') in two reads, at blocks ' + first + ' and ' + block + ', both past its refund block ' + tl + ' + '
+                        + NEVER_LOCKED_MARGIN_BLOCKS + '; the node never returned a transaction id for it, no coin was ever recorded for it, '
+                        + 'and no claim or refund of it exists');
+                });
+            });
+        });
+    }
+
+    /** The tx hash of my own Ethereum lock: EV_STARTED (initiator), EV_CPSENT (responder) or, 0.1.83, the newest
+     *  EV_CPTRY (a responder broadcast whose answer was lost) on an "ETH:" token.
      *  null if none was ever recorded (newContract threw, or the answer was lost). */
     function ethLockTx(hash, cb) {
         DB.getEvents(hash, function (e, evs) {
             if (e || !evs) return cb(null);
             for (var i = 0; i < evs.length; i++) {
                 var r = evs[i];
-                if ((r.event === DB.EV_STARTED || r.event === DB.EV_CPSENT) && r.token && String(r.token).indexOf('ETH') === 0
+                if ((r.event === DB.EV_STARTED || r.event === DB.EV_CPSENT || r.event === DB.EV_CPTRY) && r.token && String(r.token).indexOf('ETH') === 0
                     && /^0x[0-9a-f]{64}$/i.test(String(r.note || ''))) return cb(r.note);
             }
             cb(null);
@@ -642,7 +713,7 @@
             // ETH_BUSY (the cross-instance lock deferred us) provably did NOT broadcast → clear the retry stamp so
             // the NEXT poll retries promptly instead of waiting out ETH_RETRY_SECS. Confirmed on-chain, not here.
             ops().withdraw(cid, secret, function (e) {
-                if (e && e.busy) delete ethAttempt[key]; delete inflight[key];
+                if (e && (e.busy || e.gap)) delete ethAttempt[key]; delete inflight[key];   // 0.1.84: ETH_GAP signed nothing either
                 if (e && e.feeRefused) return feeRefused('withdraw', key, hash, e, next);
                 if (!e && sw) return markSecretOut(sw, hash, next);   // R3-1: only once it was really broadcast
                 next();
@@ -654,7 +725,7 @@
         if (!ethRetryDue(key) || inflight[key]) return next();
         inflight[key] = true; markEthAttempt(key);
         ops().refund(cid, function (e, tx) {
-            if (e && e.busy) delete ethAttempt[key];
+            if (e && (e.busy || e.gap)) delete ethAttempt[key];   // 0.1.84: ETH_GAP signed nothing either: retried on the next poll
             delete inflight[key];
             if (e && e.feeRefused) return feeRefused('refund', key, hash, e, next);
             if (e || !tx) return next();
@@ -911,11 +982,11 @@
     }
 
     AX.settle = {
-        configure: configure, ready: ready, poll: poll,
+        configure: configure, ready: ready, poll: poll, confirmPendingMinima: confirmPendingMinima, CONFIRM_PER_PASS: CONFIRM_PER_PASS,
         secondEndpointAgrees: secondEndpointAgrees, amountTokenOk: amountTokenOk, stripReqToken: stripReqToken, decimalsOf: decimalsOf,
         deadlines: deadlines, onMakerNotice: onMakerNotice, noteTimeouts: noteTimeouts, refundNow: refundNow, visibility: visibility,
         NOTICE_RETRYING: NOTICE_RETRYING, NOTICE_DECLINED: NOTICE_DECLINED,
-        _setNow: function (fn) { _now = fn; }, _reset: function () { ethAttempt = {}; inflight = {}; lastFail = {}; feeTold = {}; },
+        _setNow: function (fn) { _now = fn; }, _reset: function () { ethAttempt = {}; inflight = {}; lastFail = {}; feeTold = {}; firstEmptyRead = {}; },
         _ethAttempt: function () { return ethAttempt; },
         ETH_RETRY_SECS: ETH_RETRY_SECS
     };

@@ -126,10 +126,11 @@
     D.selectMarket('mxusdt');
 
     // scanBoth asks the node for BOTH sentinels, each with the selection it belongs to, and leaves the selection alone.
-    var realCmd = AX.mds.cmd, asked = [];
+    var realCmd = AX.mds.cmd, realCmdR = AX.mds.cmdR, asked = [];
     AX.mds.cmd = function (c, cb) { var m = /address:(0x[0-9A-F]+)/i.exec(c); if (/^coins /.test(c)) asked.push(m && m[1]); cb({ status: true, response: [] }); };
+    AX.mds.cmdR = function (c, cb) { cb(c === 'block' ? null : new Error('unexpected ' + c), { block: '1000' }); };   // doors 0.1.89+: the scan reads the tip
     var got = null; D.scanBoth(function (b) { got = b; });
-    AX.mds.cmd = realCmd;
+    AX.mds.cmd = realCmd; AX.mds.cmdR = realCmdR;
     T.eq('scanBoth: scans USDTSWAP then MINIMASWAP', asked, [TR.MXUSDT.orderBookAddr, TR.MINIMA.orderBookAddr]);
     T.eq('scanBoth: one (empty) book per market', got, { mxusdt: {}, minima: {} });
     T.ok('scanBoth: selection untouched', TR.active() === TR.MXUSDT);
@@ -152,9 +153,48 @@
     T.ok('ENTER: ceilings are each market’s own depth (MINIMA: second ask is beyond 2% slippage)', buy[0].depth === 200 && buy[1].depth === 10000);
     var sell = D.quoteBoth(books, true, '5', {});
     T.ok('EXIT MxUSD route: 5 MxUSD → 4.95 USDT at the best bid', sell[0].plan && Math.abs(sell[0].plan.totalUsdt - 4.95) < 1e-9);
-    T.ok('EXIT MINIMA route: 5 MINIMA → 0.095 USDT at the best bid', sell[1].plan && Math.abs(sell[1].plan.totalUsdt - 0.095) < 1e-9);
+    // doors 0.1.75+ (owner, 30 Nov 2026): a swap worth under $1 is never started — 5 MINIMA at 0.019 is $0.095
+    T.eq('EXIT MINIMA route: 5 MINIMA → 0.095 USDT is under the $1 smallest swap: refused, in AtomiX\'s words', [sell[1].plan, sell[1].err],
+        [null, 'The smallest swap is $1; this one is worth $0.095.']);
+    var sell100 = D.quoteBoth(books, true, '100', {});
+    T.ok('EXIT MINIMA route: 100 MINIMA → 1.9 USDT at the best bid', sell100[1].plan && Math.abs(sell100[1].plan.totalUsdt - 1.9) < 1e-9);
     T.eq('no-amount quote: best prices only, no plan', [D.planRoute(books.minima, 'minima', true, '', null).plan, D.planRoute(books.minima, 'minima', true, '', null).best], [null, 0.019]);
     var none = D.planRoute({}, 'minima', false, '10', null);
     T.ok('empty book: names the coin and refuses', !none.plan && /selling MINIMA/.test(none.err));
+    // ---------- the take (doors 0.1.89+): the engine's own sweep, every part at once; hooks re-check the maker's level ----------
+    (function () {
+        var B = AX.book, EN = AX.engine, DBX = AX.swapdb, keep = { scan: B.scan, ss: EN.sweepSell, sb: EN.sweepBuy, all: DBX.allSwaps };
+        try {
+            var scanned = [], fresh = books.minima, seen = null;
+            B.scan = function (cb) { scanned.push(TR.active().key); cb(null, fresh); };
+            var hk = D.legHooks('minima', fresh['0xb1'], true, { minima: '100', usdt: '1.9' }, { onBook: function (b) { seen = b; } });
+            var live = null; hk.makerLive(function (ok, why) { live = [ok, why]; });
+            T.eq('legHooks: a fresh scan of the ROUTE\'s book (MINIMA market), the level still takes the part → live', [scanned, live, seen === fresh], [['minima'], [true, null], true]);
+            live = null; D.legHooks('minima', fresh['0xb1'], true, { minima: '20000', usdt: '380' }, {}).makerLive(function (ok, why) { live = [ok, why]; });
+            T.ok('legHooks: a part bigger than the maker\'s current level → not live, says why, nothing locked', live && live[0] === false && /^Not started, nothing was locked: /.test(live[1]));
+            B.scan = function (cb) { cb(new Error('no tip')); };
+            live = null; hk.makerLive(function (ok) { live = ok; });
+            T.eq('legHooks: a scan that fails proves nothing → not live', live, false);
+
+            var t0 = Date.now(), driver = null, lines = [], fin = null;
+            EN.sweepSell = function (legs, hooksFor, say) { driver = { sell: true, n: legs.length, hooks: hooksFor(legs[0]), say: say }; };
+            EN.sweepBuy = function (legs, hooksFor, say) { driver = { sell: false, n: legs.length, hooks: hooksFor(legs[0]), say: say }; };
+            DBX.allSwaps = function (cb) { cb(null, [
+                { hash: 'aa', role: 'INITIATOR', direction: 'MINIMA_TO_ERC20', status: 'LOCKED', created: t0 + 5 },
+                { hash: 'bb', role: 'INITIATOR', direction: 'MINIMA_TO_ERC20', status: 'ERROR', created: t0 + 6 },
+                { hash: 'cc', role: 'INITIATOR', direction: 'MINIMA_TO_ERC20', status: 'LOCKED', created: t0 - 60000 },
+                { hash: 'dd', role: 'RESPONDER', direction: 'MINIMA_TO_ERC20', status: 'LOCKED', created: t0 + 7 }]); };
+            var plan = { sell: true, legs: [{ maker: fresh['0xb1'], minima: '100', usdt: '1.9' }, { maker: fresh['0xb2'], minima: '100', usdt: '1.8' }] };
+            D.selectMarket('mxusdt');
+            D.sweep(plan, 'minima', { me: 'ME', myPublicId: 'PUB' }, function (t) { lines.push(t); }, function (t, rows) { fin = [t, rows.map(function (r) { return r.hash; })]; });
+            T.eq('sweep: a SELL plan goes to the engine\'s sweepSell with every part at once, its hooks per part, the route selected',
+                [driver.sell, driver.n, typeof driver.hooks.makerLive, driver.hooks.me, TR.active() === TR.MINIMA], [true, 2, 'function', 'ME', true]);
+            driver.say('Sweep in progress — part 1/2: locking…'); driver.say('Sweep finished — part 1/2: locked · part 2/2: locked');
+            T.eq('sweep: every line reaches the screen; at the end, only this take\'s own rows (not ERROR, not older, not a maker row)',
+                [lines.length, fin], [2, ['Sweep finished — part 1/2: locked · part 2/2: locked', ['aa']]]);
+            D.sweep({ sell: false, legs: plan.legs }, 'mxusdt', {}, function () {}, function () {});
+            T.eq('sweep: a BUY plan goes to the engine\'s sweepBuy', [driver.sell, driver.n], [false, 2]);
+        } finally { B.scan = keep.scan; EN.sweepSell = keep.ss; EN.sweepBuy = keep.sb; DBX.allSwaps = keep.all; D.selectMarket('mxusdt'); }
+    })();
     T.ok('statusText names the MINIMA notify output', D.statusText({ sellToken: 'USDT', sellAmount: '1', buyToken: 'MINIMA', buyAmount: '47', status: 'COMPLETE' }, null).indexOf('0.0001 MINIMA') > 0);
 })();

@@ -2,13 +2,13 @@
  * ui/doors.js — the DOORS tab: how ERC20 USDT users enter and leave Dexicon, through the vendored AtomiX TAKER engine
  * (doors/). Three panes over ONE flow — ENTER (USDT in), EXIT (out to USDT, forwarded to an Ethereum address), SWAP
  * (either direction, delivered where the user says) — each a best-price-first sweep of an AtomiX order book exactly as
- * atomix-mds lib/app.js does it (onReview → buildSweepPlan → startLeg per part; SELL parts serialised on their on-chain
- * confirm, BUY parts nonce-serialised), plus a forward queued per part (lib/door.js) that the service carries out.
+ * atomix-mds lib/app.js does it (onReview → buildSweepPlan → the engine's sweepSell / sweepBuy: every part an independent
+ * swap, started at once, best price first), plus a forward queued per part (lib/door.js) that the service carries out.
  *
  * BOTH AtomiX markets (owner 2026-10-22): every pane quotes the MxUSD market (USDT ⇄ MxUSD) and the MINIMA market
  * (USDT ⇄ MINIMA) side by side — amount out, average price, ceiling, live makers — and the user picks the route. The
  * market is selected through the engine's own AX.trading selection (AX.door.withMarket / selectMarket); doors/*.js is
- * never edited. One take at a time: a take holds the selection until every part's callback has fired.
+ * never edited. One take at a time: a take holds the selection until its sweep has finished.
  *
  * Settlement never runs here: service.js (AXService) claims, withdraws and refunds. Exposes window.DexiconDoors;
  * ui/app.js's single MDS.init calls inited / onBlock / refresh. Identifiers are shown in FULL, tap to copy.
@@ -181,57 +181,27 @@
     }
     function confirm() {
         if (!review || busy) return;
-        var p = review.plan, to = review.to, key = review.key;
+        var p = review.plan, to = review.to, key = review.key, c = DR.coinOf(key);
         $('doorConfirm').disabled = true; $('doorDialog').close();
-        // The engine takes in whichever market AX.trading has selected; hold this route until every part has called back.
-        DR.selectMarket(key); busy = true;
-        PD.setStage('Starting AtomiX swap (' + DR.coinOf(key) + ' market)…'); PD.paintNotice();
-        if (p.sell) startSell(p, key, to, 0, 0); else startBuy(p, key, to);
+        busy = true;
+        PD.setStage('Starting AtomiX swap (' + c + ' market)…'); PD.paintNotice();
+        // every part at once, best price first, in the engine's own sweep (doors 0.1.89+); the route stays selected until it ends
+        DR.sweep(p, key, {
+            me: ctx.identities[key], myPublicId: ctx.identities[key].publicId(), onWithdrawn: refreshBook,
+            onBook: function (b) { books[key] = b; }
+        }, function (text) { PD.setStage(text); PD.paintNotice(); }, function (text, rows) {
+            finish();
+            rows.forEach(function (r) {
+                PD.appendActivity('AtomiX: locked ' + r.sellAmount + ' ' + r.sellToken + ' for ' + r.buyAmount + ' ' + r.buyToken + ' — swap ' + r.hash, Date.now());
+                if (to) queued(r.hash, p.sell ? 'usdt' : 'minima', to);
+            });
+            notice('AtomiX: ' + text + (rows.length ? ' — the service completes the swap.' : ''), rows.length ? 'posted' : 'error');
+            refresh();
+        });
         review.amtEl.value = ''; review = null;
     }
     function finish() { busy = false; PD.setStage(''); quote(); }
-    function hooks(maker, key, sell) {
-        return {
-            makerLive: function () { return B.makerLive(books[key][maker.signerPk], sell); },
-            me: ctx.identities[key], myPublicId: ctx.identities[key].publicId(),
-            onWithdrawn: refreshBook,
-            onNote: function (tag) { if (tag && tag.indexOf('buy-notify-failed') === 0) notice('USDT locked, but telling the maker failed (' + tag + ') — it can still find the lock by hashlock.', 'error'); }
-        };
-    }
-    function queued(hash, kind, to) { if (to) DR.queueForward(AX.mds, hash, kind, to, function (e) { if (e) notice('Forward not queued for ' + hash + ': ' + e.message, 'error'); refresh(); }); else refresh(); }
-    /** SELL parts lock unpinned coins → each waits for the previous lock to confirm (no double-select). */
-    function startSell(p, key, to, i, ok) {
-        var c = DR.coinOf(key);
-        if (i >= p.legs.length) { finish(); notice('AtomiX: ' + ok + '/' + p.legs.length + ' part' + (p.legs.length === 1 ? '' : 's') + ' locked — the service completes the swap.', 'posted'); return; }
-        var leg = p.legs[i];
-        DR.selectMarket(key);   // nothing else changes it mid-take; re-asserted per part as belt and braces
-        PD.setStage('Locking part ' + (i + 1) + '/' + p.legs.length + ' (' + c + ') on Minima…'); PD.paintNotice();
-        EN.startLeg(leg.maker, 'USDT', true, leg.minima, leg.usdt, hooks(leg.maker, key, true), function (err, hash) {
-            if (err) { finish(); notice('AtomiX swap stopped at part ' + (i + 1) + ': ' + err.message, 'error'); refresh(); return; }
-            PD.appendActivity('AtomiX: locked ' + leg.minima + ' ' + c + ' for ' + leg.usdt + ' USDT — swap ' + hash, Date.now());
-            queued(hash, 'usdt', to);
-            pollConfirm(hash, true, function (confirmed) {
-                if (confirmed) return startSell(p, key, to, i + 1, ok + 1);
-                finish(); notice('Part ' + (i + 1) + ' is still confirming; remaining parts not sent — try again shortly.', 'error');
-            });
-        });
-    }
-    /** BUY parts are nonce-serialised by the ETH sender → fire back-to-back. */
-    function startBuy(p, key, to) {
-        var done = 0, ok = 0, c = DR.coinOf(key);
-        p.legs.forEach(function (leg, i) {
-            EN.startLeg(leg.maker, 'USDT', false, leg.minima, leg.usdt, hooks(leg.maker, key, false), function (err, hash) {
-                done++;
-                if (err) notice('AtomiX part ' + (i + 1) + ' failed: ' + err.message, 'error');
-                else { ok++; PD.appendActivity('AtomiX: locked ' + leg.usdt + ' USDT for ' + leg.minima + ' ' + c + ' — swap ' + hash, Date.now()); queued(hash, 'minima', to); }
-                if (done === p.legs.length) { finish(); if (ok) notice('AtomiX: ' + ok + '/' + p.legs.length + ' USDT lock' + (ok === 1 ? '' : 's') + ' sent — the service completes the swap.', 'posted'); }
-            });
-        });
-    }
-    function pollConfirm(hash, sell, cb) {
-        var tries = 0;
-        (function loop() { EN.confirmMyLock(hash, sell, function (found) { if (found) return cb(true); if (++tries > 24) return cb(false); setTimeout(loop, 5000); }); })();
-    }
+    function queued(hash, kind, to) { DR.queueForward(AX.mds, hash, kind, to, function (e) { if (e) notice('Forward not queued for ' + hash + ': ' + e.message, 'error'); refresh(); }); }
 
     // ---------- door swaps (durable: swapdb + forward records) ----------
     function refresh() {

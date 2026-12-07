@@ -47,15 +47,33 @@
         this.endpoints = eps;
     };
 
-    /** Raw JSON-RPC call with endpoint fallback. cb(err, result). The first endpoint that answers sticks. */
-    Rpc.prototype.call = function (method, params, cb) {
-        var self = this, errs = [];
+    /** Raw JSON-RPC call with endpoint fallback. cb(err, result). The first endpoint that answers sticks. A total
+     *  failure carries err.rejectedByAll = the JSON-RPC error messages when EVERY endpoint answered with an error
+     *  object (or a rate-limit page, 0.1.84), else null (some answer was lost: transport, non-JSON — that endpoint may
+     *  have acted on the call).
+     *  authorize (optional, 0.1.91 re-review R2): asked before EVERY endpoint attempt; a reason (string) stops the call
+     *  there with err.stopped = the reason. err.rejectedByAll then says whether the attempts already made were all
+     *  answered refusals ([] = none was made), i.e. whether anything can have gone out. */
+    Rpc.prototype.call = function (method, params, cb, authorize) {
+        var self = this, errs = [], rej = [];
         var i = 0, eps = self.endpoints;
         function tryNext() {
-            if (i >= eps.length) return cb(new Error(method + ' failed on all RPCs: ' + errs.join('  |  ')));
+            var why = null;
+            if (authorize) { try { why = authorize(); } catch (e) { why = 'the call could not be authorized (' + e.message + ')'; } }
+            if (why) {
+                var xe = new Error(String(why) + (errs.length ? ' (attempts before it: ' + errs.join('  |  ') + ')' : ''));
+                xe.stopped = String(why);
+                xe.rejectedByAll = rej.length === errs.length ? rej : null;
+                return cb(xe);
+            }
+            if (i >= eps.length) {
+                var fe = new Error(method + ' failed on all RPCs: ' + errs.join('  |  '));
+                fe.rejectedByAll = errs.length && rej.length === errs.length ? rej : null;
+                return cb(fe);
+            }
             var ep = eps[i++];
             self._callOnce(ep, method, params, function (err, result) {
-                if (err) { errs.push(err.message); return tryNext(); }
+                if (err) { errs.push(err.message); if (err.rpcMessage != null) rej.push(err.rpcMessage); return tryNext(); }
                 if (ep !== self.url) self.url = ep;   // stick to whichever responded
                 cb(null, result);
             });
@@ -70,12 +88,22 @@
             try { body = M.netText(res); } catch (e) { return cb(new Error(host(url) + ' body read error: ' + e.message)); }
             var trimmed = body == null ? '' : String(body).trim();
             // A healthy node answers with a JSON object; anything else (HTML error page, 5xx text, empty) is a fail.
-            if (trimmed.charAt(0) !== '{') return cb(new Error(host(url) + ' non-JSON: ' + snippet(trimmed)));
+            if (trimmed.charAt(0) !== '{') {
+                var ne = new Error(host(url) + ' non-JSON: ' + snippet(trimmed));
+                // 0.1.84: a gateway's rate-limit page (HTTP 429 "Too Many Requests") is an answer: the request was turned
+                // away before any node took it, so ethtx may count it as "not accepted" rather than a lost answer.
+                // 0.1.85: judged on the same first 80 characters ethtx is handed (it was the whole body, so a phrase past
+                // character 80 made a "refusal" whose message ethtx could not recognise)
+                var sn = snippet(trimmed);
+                if (/too many requests|rate.?limit/i.test(sn)) ne.rpcMessage = sn;
+                return cb(ne);
+            }
             var resp;
             try { resp = JSON.parse(trimmed); } catch (e) { return cb(new Error(host(url) + ' parse error: ' + e.message)); }
             if (resp.error) {
                 var m = resp.error && resp.error.message ? resp.error.message : snippet(trimmed);
-                return cb(new Error(host(url) + ': ' + m));
+                var re = new Error(host(url) + ': ' + m); re.rpcMessage = String(m);   // the node answered, with a refusal
+                return cb(re);
             }
             cb(null, resp.result);
         });
@@ -85,8 +113,8 @@
      *  specific, independent node (settle's never-locked check). cb(err, result). */
     Rpc.prototype.callOn = function (url, method, params, cb) { this._callOnce(url, method, params, cb); };
 
-    Rpc.prototype.callStr = function (method, params, cb) {
-        this.call(method, params, function (e, r) { cb(e, e ? null : (r == null ? null : String(r))); });
+    Rpc.prototype.callStr = function (method, params, cb, authorize) {
+        this.call(method, params, function (e, r) { cb(e, e ? null : (r == null ? null : String(r))); }, authorize);
     };
 
     // ---- typed convenience reads (all cb(err, value)) ----
@@ -125,8 +153,8 @@
     Rpc.prototype.ethCall = function (to, data, cb) {
         this.callStr('eth_call', [{ to: to, data: data }, 'latest'], cb);
     };
-    Rpc.prototype.sendRawTransaction = function (signedHex, cb) {
-        this.callStr('eth_sendRawTransaction', [signedHex], cb);
+    Rpc.prototype.sendRawTransaction = function (signedHex, cb, authorize) {
+        this.callStr('eth_sendRawTransaction', [signedHex], cb, authorize);
     };
 
     AX.ethrpc = { Rpc: Rpc, hexToBig: hexToBig, FALLBACKS: FALLBACKS };

@@ -118,7 +118,7 @@
         answer = function (cb) { cb(null, '0x' + 'f9'.repeat(32)); };
         D.processForwards(deps, function () { }); D.processForwards(deps, function () { });
         T.eq('V4: an unknown send outcome → review (with the full tx hash), never paid again by a later poll (0.0.204: pending, paid again)',
-            [pays.length, st(H8), JSON.parse(kv[D.fwdKey(H8)]).err.indexOf('0x' + 'f8'.repeat(32)) >= 0], [1, 'review', true]);
+            [pays.length, st(H8), JSON.parse(kv[D.fwdKey(H8)]).tx === '0x' + 'f8'.repeat(32)], [1, 'review', true]);   // 0.0.208: the hash is the record's tx
         var rv = null; D.retryForward(mds, H8, function (e) { rv = e; });
         T.eq('V3: RETRY of a forward in review is refused: it stays review, nothing is sent', [!!rv, st(H8), pays.length], [true, 'review', 1]);
         // a send PROVEN not to have gone out is tried again
@@ -162,6 +162,48 @@
         while (sends.length) sends.shift()(null, '0x' + 'fc'.repeat(32));
         var fC = JSON.parse(kv[D.fwdKey(HC)]);
         T.eq('W1: an outcome write from an attempt that no longer owns the claim is refused', [pays.length, fC.status, fC.owner], [1, 'sending', 'another-attempt']);
+
+        // X2 (sixth review, part 2): a USDT forward names its transaction (full hash, nonce) on the record BEFORE the broadcast
+        var HD = '0x' + 'd8'.repeat(32), TXD = '0x' + 'e7'.repeat(32), atBroadcast = null;
+        swaps[AX.swapdb.norm(HD)] = { hash: HD, status: 'COMPLETE', buyToken: 'USDT', buyAmount: '10' };
+        AX.wallet.sendUsdt = function (rpc, priv, from, to, amt, cb, before) {
+            pays.push(to + ':' + amt);
+            if (!before) { var e0 = new Error('eth_sendRawTransaction failed on all RPCs: transport'); e0.txHash = TXD; e0.nonce = 7; return cb(e0); }
+            before({ hash: TXD, nonce: 7 }, function (eb) {
+                if (eb) { var en = new Error('not recorded: ' + eb.message); en.notSent = true; return cb(en); }
+                atBroadcast = JSON.parse(kv[D.fwdKey(HD)]);
+                var e = new Error('eth_sendRawTransaction failed on all RPCs: transport'); e.txHash = TXD; e.nonce = 7; cb(e);
+            });
+        };
+        pays = []; D.queueForward(mds, HD, 'usdt', ADDR, function () { });
+        D.processForwards(deps, function () { });
+        var fD = JSON.parse(kv[D.fwdKey(HD)]), sD = D.statusText(swaps[AX.swapdb.norm(HD)], fD);
+        T.eq('X2: the transfer\'s full hash and nonce are on the record before its broadcast; its reply lost → review with them',
+            [!!atBroadcast && atBroadcast.status, atBroadcast && atBroadcast.tx, atBroadcast && atBroadcast.nonce, fD.status, fD.tx, fD.nonce, pays.length], ['sending', TXD, 7, 'review', TXD, 7, 1]);
+        T.ok('X2: the review card shows that transaction in full, says to check it first, and never invites a send while it is pending',
+            sD.indexOf(TXD) > 0 && sD.indexOf('nonce 7') > 0 && /Check Ethereum transaction 0x[0-9a-f]{64}/.test(sD)
+            && /Do not send it yourself while that transaction is pending/.test(sD) && !/if nothing arrived, send it yourself/.test(sD));
+        // X2: a sent forward whose outcome write is refused keeps its transaction: written again on the next pass, never review
+        var HE = '0x' + 'e8'.repeat(32), refuseOutcome = 1;
+        swaps[AX.swapdb.norm(HE)] = { hash: HE, status: 'COMPLETE', buyToken: 'mxUSDT', buyAmount: '2' };
+        var realCmdE = mds.cmdR, sendsE = 0;
+        mds.cmdR = function (c, cb) { sendsE++; cb(null, { txpowid: '0x' + 'f1'.repeat(32) }); };
+        mds.failWrite = function (k) { if (k !== D.fwdKey(HE)) return false; var rec = JSON.parse(kv[k]); return rec.status === 'sending' && refuseOutcome-- > 0; };
+        D.queueForward(mds, HE, 'minima', 'MxG080CRJB1D4NHGRYGNF7Q52FK7023UM3FUUPVD1W1WCQZSA8MDQ25982N842G', function () { });
+        D.processForwards(deps, function () { });
+        var e1 = JSON.parse(kv[D.fwdKey(HE)]).status;
+        D.processForwards(deps, function () { });
+        var fE = JSON.parse(kv[D.fwdKey(HE)]);
+        T.eq('X2: a sent forward whose outcome could not be saved stays "sending" (not review), and the next pass saves it as sent with its transaction; sent once (0.0.207: review, its tx lost)',
+            [e1, fE.status, fE.tx, sendsE], ['sending', 'sent', '0x' + 'f1'.repeat(32), 1]);
+        mds.failWrite = null; mds.cmdR = realCmdE;
+        // X2: a record left "sending" by a runtime that stopped keeps the transaction it noted: review names it
+        var HF = '0x' + 'f8'.repeat(32), TXF = '0x' + 'ab'.repeat(32);
+        swaps[AX.swapdb.norm(HF)] = { hash: HF, status: 'COMPLETE', buyToken: 'USDT', buyAmount: '3' };
+        kv[D.fwdKey(HF)] = JSON.stringify({ hash: AX.swapdb.norm(HF), kind: 'usdt', to: ADDR, status: 'sending', attempts: 1, owner: 'a-runtime-that-stopped', tx: TXF, nonce: 9, amount: '3', ts: 1 });
+        D.processForwards(deps, function () { });
+        var fF = JSON.parse(kv[D.fwdKey(HF)]);
+        T.eq('X2: stopped mid-send → review, the noted transaction kept, and the card shows it in full', [fF.status, fF.tx, fF.nonce, D.statusText(swaps[AX.swapdb.norm(HF)], fF).indexOf(TXF + ' (nonce 9') > 0], ['review', TXF, 9, true]);
         AX.wallet.sendUsdt = realUsdt; AX.swapdb.getSwap = realGetSwap;
     })();
     // 0.0.167 (review, MINOR): 'sending' is saved (checked) BEFORE the send; a failed save sends nothing; a 'sending' record

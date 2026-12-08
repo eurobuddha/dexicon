@@ -38,6 +38,40 @@
     function useLock(acquireFn, releaseFn) { _acquire = acquireFn; _release = releaseFn; }
     function acquire(cb) { if (_acquire) _acquire(cb); else cb(true); }
     function release(cb) { if (_release) _release(cb); else cb(); }
+    // 0.1.95 (sixth review, limit a): an attempt's nonce and signed bytes are written to the store BEFORE its broadcast
+    // (ax_kv ethtx_unk_<chainId>_<address>_<nonce>) and reloaded when an address is first used, so after a restart an
+    // attempt whose outcome is unknown is still st.unk: its bytes go out again first and nothing else is signed at its
+    // nonce. The row goes when the outcome is clear (sent, or refused everywhere) or the chain settles the nonce.
+    // Unwired (tests, pre-boot) → memory only, as before.
+    var _store = null;
+    function useStore(M) { _store = M || null; }
+    function unkPrefix(chainId, address) { return 'ethtx_unk_' + chainId + '_' + String(address).toLowerCase() + '_'; }
+    function keep(address, a, cb) {
+        if (!_store) return cb(null);
+        var v = JSON.stringify({ nonce: a.nonce, raw: a.raw, at: a.at, to: a.to, data: a.data, value: String(a.value), gp: String(a.gp), gasLimit: String(a.gasLimit), chainId: a.chainId });
+        _store.kvSet(unkPrefix(a.chainId, address) + a.nonce, v, function (e) { cb(e || null); });
+    }
+    function forget(address, a) { if (_store && a) _store.kvDel(unkPrefix(a.chainId, address) + a.nonce, function () { }); }
+    /** Once per address: the newest stored attempt becomes st.unk (older rows are dropped: in memory a newer unknown
+     *  attempt replaces an older one the same way). cb(err) when the store could not be read: nothing is signed. */
+    function loadUnk(st, job, cb) {
+        if (!_store || st.loaded) return cb(null);
+        var pre = unkPrefix(job.chainId, job.address);
+        _store.sql("SELECT k, v FROM ax_kv WHERE k LIKE '" + pre.split("'").join("''") + "%'", function (r) {
+            if (!r || !r.status) return cb(new Error('ETH_STORE: the record of earlier Ethereum attempts could not be read (' + ((r && r.error) || 'no answer') + '). Nothing was signed.'));
+            var rows = r.rows || [], best = null, all = [], i, a, k;
+            for (i = 0; i < rows.length; i++) {
+                k = rows[i].K !== undefined ? rows[i].K : rows[i].k;
+                if (String(k).indexOf(pre) !== 0) continue;
+                try { a = JSON.parse(rows[i].V !== undefined ? rows[i].V : rows[i].v); a = { nonce: Number(a.nonce), raw: String(a.raw), at: Number(a.at), to: a.to, data: a.data, value: BigInt(a.value), gp: BigInt(a.gp), gasLimit: BigInt(a.gasLimit), chainId: a.chainId }; } catch (x) { continue; }
+                all.push(a); if (!best || a.nonce > best.nonce) best = a;
+            }
+            for (i = 0; i < all.length; i++) if (all[i] !== best) forget(job.address, all[i]);
+            if (best && !st.unk) st.unk = best;
+            st.loaded = true;
+            cb(null);
+        });
+    }
     function busyErr() { var e = new Error('ETH_BUSY: another instance is broadcasting — retry'); e.busy = true; e.notSent = true; return e; }
 
     // 0.1.83 (live 30 Nov 2026: a maker's USDT counter-leg failed, its row stayed LOCKED and was never retried): every
@@ -104,7 +138,7 @@
     }
 
     function slot(address) {
-        return ADDR[address] || (ADDR[address] = { st: { next: -1, syncAtMs: 0, unk: null, tried: [] }, q: [], busy: false });
+        return ADDR[address] || (ADDR[address] = { st: { next: -1, syncAtMs: 0, unk: null, tried: [], loaded: false }, q: [], busy: false });
     }
     /** Forget all cached nonce state — call on a chain/endpoint switch so we cold-start from the new node. */
     function resetAll() { ADDR = {}; }
@@ -112,11 +146,14 @@
     /**
      * send(rpc, privHex, address, chainId, to, data, value, gasLimit, cb(err, txHash)). value/gasLimit are
      * BigInt (value may be null → 0). Serialised per address: concurrent calls queue and run one at a time.
+     * before (0.1.95, optional): before(info, go) runs once the tx is signed and stored and BEFORE its broadcast, with
+     * info = { hash, nonce } (full tx hash); go(err) — an err means it is not broadcast (a definite not-sent). A caller
+     * that must name the tx even if its own later write fails (Dexicon's forwards) records it here.
      */
-    function send(rpc, privHex, address, chainId, to, data, value, gasLimit, cb, authorize) {
+    function send(rpc, privHex, address, chainId, to, data, value, gasLimit, cb, authorize, before) {
         var s = slot(address);
         s.q.push({ rpc: rpc, privHex: privHex, address: address, chainId: chainId, to: to, data: data,
-            value: value == null ? 0n : value, gasLimit: gasLimit, cb: AX.flow.once(cb), authorize: authorize || null });
+            value: value == null ? 0n : value, gasLimit: gasLimit, cb: AX.flow.once(cb), authorize: authorize || null, before: before || null });
         pump(s);
     }
 
@@ -137,7 +174,8 @@
     function doSend(st, job, done) {
         var rpc = job.rpc, alloc, newNext, newSync, no0 = refused(job);
         if (no0) return done(no0);   // R2: it waited in the queue past its deadline
-        rpc.getTransactionCount(job.address, function (e1, pendingBig) {
+        loadUnk(st, job, function (eL) { if (eL) return done(notSent(eL)); go(); });
+        function go() { rpc.getTransactionCount(job.address, function (e1, pendingBig) {
             if (e1) return done(notSent(e1));
             var pending = Number(pendingBig), now = _now();
             if (st.next < 0 || pending >= st.next) {          // cold | in-sync | external tx advanced us
@@ -154,7 +192,7 @@
             // deadline never settle it, and no OTHER call is ever signed at its nonce (0.1.92-0.1.93 replaced an expired
             // one with another send or a self-transfer, and 0.1.85-0.1.91 re-used it after STALE_MS: both removed).
             mined(rpc, job.address, function (m) {
-                if (m !== null && m > u.nonce) { st.unk = u = null; return gate(); }
+                if (m !== null && m > u.nonce) { forget(job.address, u); st.unk = u = null; return gate(); }
                 // 0.1.84 (B1): it may be a GAP: everything signed above it would queue behind it and never mine (the time-
                 // critical withdraw that reveals a secret, a refund, a counter-leg), so it goes out again FIRST. 0.1.94: if
                 // today's price is above what it paid (0.1.85 F2: hours later at its old price it cannot mine), the SAME
@@ -172,33 +210,47 @@
                                 catch (e) { raw = u.raw; }
                             }
                         }
-                        again(raw, raw === u.raw ? u.gp : gp);
+                        if (raw === u.raw) return again(raw, u.gp);
+                        // written before it goes out (same row: same nonce); not writable → the original bytes go out instead
+                        var a2 = { nonce: u.nonce, raw: raw, at: u.at, to: u.to, data: u.data, value: u.value, gp: gp, gasLimit: u.gasLimit, chainId: u.chainId };
+                        keep(job.address, a2, function (eK) { if (eK) again(u.raw, u.gp); else again(raw, gp); });
                     });
                 });
             });
             function again(raw, gp) {
                 rpc.sendRawTransaction(raw, function (eR, hR) {
                     var definite = eR && refusedByAll(eR) && !eR.rejectedByAll.some(function (m2) { return KNOWN.test(m2); });
+                    if (definite && raw !== u.raw) {
+                        // 0.1.95 (sixth review X1): the sped-up copy was refused everywhere (e.g. "insufficient funds" at the higher
+                        // price): the stored row goes back to the original, and unless the slot is spent or taken the ORIGINAL bytes
+                        // go out now, as 0.1.93 sent them. The speed-up never leaves the address worse off than not trying it.
+                        var spent = eR.rejectedByAll.some(function (m2) { return SLOT_TAKEN.test(m2); });
+                        return keep(job.address, u, function () { if (spent) answered(u.raw, eR, null); else again(u.raw, u.gp); });
+                    }
                     if (!definite && raw !== u.raw) { u.raw = raw; u.gp = gp; }   // the newer bytes may be out: they are u now
-                    var inPool = (!eR && hR && String(hR).indexOf('0x') === 0) || (eR && KNOWN.test(String(eR.message)));   // any endpoint has it
-                    // 0.1.85: a retry of the SAME call is that very tx, now in a pool: answer its hash, sign nothing
-                    if (inPool) return sameIntent(u, job) ? done(null, txHashOf(u.raw)) : above();
-                    if (definite && eR.rejectedByAll.every(function (m2) { return /nonce too low/i.test(m2); })) { st.unk = null; return above(); }
-                    // underpriced: a version of it priced higher sits in a pool → sign above it
-                    if (definite && eR.rejectedByAll.some(function (m2) { return SLOT_TAKEN.test(m2); })) return sameIntent(u, job) ? done(null, txHashOf(u.raw)) : above();
-                    var ge = new Error('ETH_GAP: an earlier Ethereum transaction (nonce ' + u.nonce + ', tx ' + txHashOf(u.raw)
-                        + ') may not have reached the network and was re-sent without a clear answer (' + (eR ? eR.message : 'no tx hash') + '). '
-                        + 'Nothing new was signed, so nothing can queue behind it; a later attempt signs once the network has that nonce.');
-                    ge.notSent = true; ge.gap = true;
-                    done(ge);
+                    answered(raw, eR, hR);
                 });
+            }
+            function answered(raw, eR, hR) {
+                var definite = eR && refusedByAll(eR) && !eR.rejectedByAll.some(function (m2) { return KNOWN.test(m2); });
+                var inPool = (!eR && hR && String(hR).indexOf('0x') === 0) || (eR && KNOWN.test(String(eR.message)));   // any endpoint has it
+                // 0.1.85: a retry of the SAME call is that very tx, now in a pool: answer its hash, sign nothing
+                if (inPool) return sameIntent(u, job) ? done(null, txHashOf(u.raw)) : above();
+                if (definite && eR.rejectedByAll.every(function (m2) { return /nonce too low/i.test(m2); })) { forget(job.address, u); st.unk = null; return above(); }
+                // underpriced: a version of it priced higher sits in a pool → sign above it
+                if (definite && eR.rejectedByAll.some(function (m2) { return SLOT_TAKEN.test(m2); })) return sameIntent(u, job) ? done(null, txHashOf(u.raw)) : above();
+                var ge = new Error('ETH_GAP: an earlier Ethereum transaction (nonce ' + u.nonce + ', tx ' + txHashOf(u.raw)
+                    + ') may not have reached the network and was re-sent without a clear answer (' + (eR ? eR.message : 'no tx hash') + '). '
+                    + 'Nothing new was signed, so nothing can queue behind it; a later attempt signs once the network has that nonce.');
+                ge.notSent = true; ge.gap = true;
+                done(ge);
             }
             /** The re-broadcast attempt is in a pool (or its slot is spent): this send signs strictly above it. */
             function above() {
                 if (alloc <= u.nonce) { alloc = u.nonce + 1; newNext = alloc + 1; }
                 gate();
             }
-        });
+        }); }
         /** 0.1.85: before signing, an unknown-outcome attempt of the SAME call in the last STALE_MS is looked up on the
          *  endpoints: on the network → that is this send, answer its hash and sign nothing (a node may have taken it and
          *  only the answer was lost; the chain is then past its nonce and the re-broadcast above never ran); not there →
@@ -251,13 +303,25 @@
                         { nonce: alloc, gasPriceWei: gp, gasLimit: job.gasLimit, to: job.to, value: job.value, data: job.data },
                         job.privHex, job.chainId);
                 } catch (e) { return done(notSent(e)); }
+                var att = { nonce: alloc, raw: raw, at: _now(), to: job.to, data: job.data, value: job.value, gp: gp, gasLimit: job.gasLimit, chainId: job.chainId };
+                keep(job.address, att, function (eK) {
+                    if (eK) return done(notSent(new Error('ETH_STORE: this attempt could not be recorded before its broadcast (' + (eK.message || eK) + '). Nothing was sent.')));
+                    if (!job.before) return broadcast(raw, gp, att);
+                    job.before({ hash: txHashOf(raw), nonce: alloc }, AX.flow.once(function (eB) {
+                        if (!eB) return broadcast(raw, gp, att);
+                        forget(job.address, att);
+                        done(notSent(new Error('the send was not recorded before its broadcast (' + (eB.message || eB) + '). Nothing was sent.')));
+                    }));
+                });
+            }
+            function broadcast(raw, gp, att) {
                 // Cross-instance lock (if wired): serialise the actual broadcast with the OTHER instance so the
                 // UI + service never clash a nonce on the shared wallet. On contention → a BUSY error (the caller
                 // retries next cycle, no worse than F1). The lock is released regardless of the broadcast outcome.
                 acquire(function (won) {
                     if (!won) return done(busyErr());
                     var no2 = refused(job);   // R2: the last moment before the bytes leave; signed but never broadcast
-                    if (no2) return release(function () { done(no2); });
+                    if (no2) return release(function () { forget(job.address, att); done(no2); });
                     rpc.sendRawTransaction(raw, function (e4, txHash) {
                         release(function () {
                             // re-review R2: the deadline passed between endpoint attempts. Every attempt made so far was
@@ -265,12 +329,14 @@
                             // earlier attempt's answer was lost → it MAY be out, the unknown path below.
                             if (e4 && e4.stopped && e4.rejectedByAll && (!e4.rejectedByAll.length || refusedByAll(e4))) {
                                 var xe = notSent(new Error(e4.stopped)); xe.expired = true;
+                                forget(job.address, att);
                                 return done(xe);
                             }
                             if (e4 && refusedByAll(e4)) {
                                 // refused everywhere: nothing went out. A taken slot (another instance's tx, or a lagging
                                 // "pending" read) is skipped from now on instead of being refused again until the heal.
                                 if (e4.rejectedByAll.some(function (m) { return SLOT_TAKEN.test(m); })) skip(alloc);
+                                forget(job.address, att);
                                 return done(notSent(e4));
                             }
                             if (e4 || !txHash || String(txHash).indexOf('0x') !== 0) {   // MAY have gone out
@@ -279,11 +345,13 @@
                                 // keep the bytes: the next send re-broadcasts them first (an older unknown below this one was
                                 // accepted on its own re-broadcast, or this send would not have been signed); and remember the
                                 // call, so a retry of it is answered with this tx instead of a second one (0.1.85)
-                                st.unk = { nonce: alloc, raw: raw, at: _now(), to: job.to, data: job.data, value: job.value, gp: gp, gasLimit: job.gasLimit, chainId: job.chainId };
+                                if (st.unk && st.unk.nonce !== alloc) forget(job.address, st.unk);   // a newer unknown replaces it
+                                st.unk = att;   // already in the store
                                 if (eu.txHash) st.tried.push({ hash: eu.txHash, to: job.to, data: job.data, value: job.value, at: st.unk.at });
                                 return done(eu);
                             }
                             st.next = newNext; st.syncAtMs = newSync;    // commit ONLY after a successful broadcast
+                            forget(job.address, att);
                             done(null, txHash);
                         });
                     }, job.authorize ? function () { var no = refused(job); return no ? no.message : null; } : null);
@@ -326,5 +394,5 @@
         })();
     }
 
-    AX.ethtx = { send: send, priced: priced, resetAll: resetAll, useLock: useLock, _setNow: function (fn) { _now = fn; }, STALE_MS: STALE_MS, MAX_GAS_PRICE_WEI: MAX_GAS_PRICE_WEI };
+    AX.ethtx = { send: send, priced: priced, resetAll: resetAll, useLock: useLock, useStore: useStore, _storeOf: function () { return _store; }, _setNow: function (fn) { _now = fn; }, STALE_MS: STALE_MS, MAX_GAS_PRICE_WEI: MAX_GAS_PRICE_WEI };
 })(typeof globalThis !== 'undefined' ? globalThis : this);

@@ -48,7 +48,9 @@
     function unkPrefix(chainId, address) { return 'ethtx_unk_' + chainId + '_' + String(address).toLowerCase() + '_'; }
     function keep(address, a, cb) {
         if (!_store) return cb(null);
-        var v = JSON.stringify({ nonce: a.nonce, raw: a.raw, at: a.at, to: a.to, data: a.data, value: String(a.value), gp: String(a.gp), gasLimit: String(a.gasLimit), chainId: a.chainId });
+        // 0.1.96: raw/gp are the ORIGINAL bytes for good; bump is the newest fee-bumped copy of the same call at the same nonce
+        var v = JSON.stringify({ nonce: a.nonce, raw: a.raw, at: a.at, to: a.to, data: a.data, value: String(a.value), gp: String(a.gp), gasLimit: String(a.gasLimit), chainId: a.chainId,
+            bump: a.bump ? { raw: a.bump.raw, gp: String(a.bump.gp) } : null });
         _store.kvSet(unkPrefix(a.chainId, address) + a.nonce, v, function (e) { cb(e || null); });
     }
     function forget(address, a) { if (_store && a) _store.kvDel(unkPrefix(a.chainId, address) + a.nonce, function () { }); }
@@ -63,7 +65,11 @@
             for (i = 0; i < rows.length; i++) {
                 k = rows[i].K !== undefined ? rows[i].K : rows[i].k;
                 if (String(k).indexOf(pre) !== 0) continue;
-                try { a = JSON.parse(rows[i].V !== undefined ? rows[i].V : rows[i].v); a = { nonce: Number(a.nonce), raw: String(a.raw), at: Number(a.at), to: a.to, data: a.data, value: BigInt(a.value), gp: BigInt(a.gp), gasLimit: BigInt(a.gasLimit), chainId: a.chainId }; } catch (x) { continue; }
+                try {
+                    a = JSON.parse(rows[i].V !== undefined ? rows[i].V : rows[i].v);
+                    a = { nonce: Number(a.nonce), raw: String(a.raw), at: Number(a.at), to: a.to, data: a.data, value: BigInt(a.value), gp: BigInt(a.gp), gasLimit: BigInt(a.gasLimit), chainId: a.chainId,
+                        bump: a.bump && a.bump.raw ? { raw: String(a.bump.raw), gp: BigInt(a.bump.gp) } : null };
+                } catch (x) { continue; }
                 all.push(a); if (!best || a.nonce > best.nonce) best = a;
             }
             for (i = 0; i < all.length; i++) if (all[i] !== best) forget(job.address, all[i]);
@@ -202,43 +208,52 @@
                 // stays "MAY have locked" and is refunded if unmatched).
                 rpc.gasPrice(function (eq, gq) {
                     rpc.baseFeePerGasOrZero(function (_eb, bf) {
-                        var want = eq ? 0n : priced(gq, bf), gp = (u.gp * 1125n + 999n) / 1000n, raw = u.raw;
-                        if (want > u.gp) {
+                        // 0.1.96 (verify of the sixth review, X1): the ORIGINAL bytes are kept for good beside the newest
+                        // fee-bumped copy (u.bump), in memory and in the stored row, and never overwritten
+                        var top = u.bump ? u.bump.gp : u.gp, want = eq ? 0n : priced(gq, bf), gp = (top * 1125n + 999n) / 1000n, nb = null;
+                        if (want > top) {
                             if (want > gp) gp = want;
                             if (gp <= MAX_GAS_PRICE_WEI) {
-                                try { raw = AX.eth.signLegacyTx({ nonce: u.nonce, gasPriceWei: gp, gasLimit: u.gasLimit, to: u.to, value: u.value, data: u.data }, job.privHex, u.chainId); }
-                                catch (e) { raw = u.raw; }
+                                try { nb = { raw: AX.eth.signLegacyTx({ nonce: u.nonce, gasPriceWei: gp, gasLimit: u.gasLimit, to: u.to, value: u.value, data: u.data }, job.privHex, u.chainId), gp: gp }; }
+                                catch (e) { nb = null; }
                             }
                         }
-                        if (raw === u.raw) return again(raw, u.gp);
-                        // written before it goes out (same row: same nonce); not writable → the original bytes go out instead
-                        var a2 = { nonce: u.nonce, raw: raw, at: u.at, to: u.to, data: u.data, value: u.value, gp: gp, gasLimit: u.gasLimit, chainId: u.chainId };
-                        keep(job.address, a2, function (eK) { if (eK) again(u.raw, u.gp); else again(raw, gp); });
+                        if (!nb) return fire(u.bump);
+                        // written before it goes out (same row: same nonce, the original kept); not writable → it does not go out
+                        var u2 = {}; for (var k in u) u2[k] = u[k];
+                        u2.bump = nb;
+                        keep(job.address, u2, function (eK) {
+                            if (eK) return fire(u.bump);
+                            u.bump = nb;
+                            var hb = txHashOf(nb.raw);
+                            if (hb) st.tried.push({ hash: hb, to: u.to, data: u.data, value: u.value, at: u.at });   // a retry looks this copy up too
+                            fire(nb);
+                        });
                     });
                 });
             });
-            function again(raw, gp) {
-                rpc.sendRawTransaction(raw, function (eR, hR) {
-                    var definite = eR && refusedByAll(eR) && !eR.rejectedByAll.some(function (m2) { return KNOWN.test(m2); });
-                    if (definite && raw !== u.raw) {
-                        // 0.1.95 (sixth review X1): the sped-up copy was refused everywhere (e.g. "insufficient funds" at the higher
-                        // price): the stored row goes back to the original, and unless the slot is spent or taken the ORIGINAL bytes
-                        // go out now, as 0.1.93 sent them. The speed-up never leaves the address worse off than not trying it.
-                        var spent = eR.rejectedByAll.some(function (m2) { return SLOT_TAKEN.test(m2); });
-                        return keep(job.address, u, function () { if (spent) answered(u.raw, eR, null); else again(u.raw, u.gp); });
+            /** The fee-bumped copy first (if any); whenever it is not clearly accepted (refused, silent, timed out, unknown),
+             *  the ORIGINAL bytes go out too: the same call at the same nonce, so only one of them can ever mine. The
+             *  speed-up never leaves the address worse off than sending the original alone. */
+            function fire(b) {
+                if (!b) return rpc.sendRawTransaction(u.raw, function (eR, hR) { answered(u.raw, eR, hR); });
+                rpc.sendRawTransaction(b.raw, function (eB, hB) {
+                    if (took(eB, hB)) return answered(b.raw, eB, hB);
+                    if (eB && refusedByAll(eB) && !eB.rejectedByAll.some(function (m2) { return SLOT_TAKEN.test(m2); }) && u.bump === b) {
+                        u.bump = null; keep(job.address, u, function () { });   // refused everywhere (e.g. funds): only the original stays
                     }
-                    if (!definite && raw !== u.raw) { u.raw = raw; u.gp = gp; }   // the newer bytes may be out: they are u now
-                    answered(raw, eR, hR);
+                    rpc.sendRawTransaction(u.raw, function (eR, hR) { answered(u.raw, eR, hR); });
                 });
             }
+            function took(eR, hR) { return (!eR && hR && String(hR).indexOf('0x') === 0) || !!(eR && KNOWN.test(String(eR.message))); }
             function answered(raw, eR, hR) {
                 var definite = eR && refusedByAll(eR) && !eR.rejectedByAll.some(function (m2) { return KNOWN.test(m2); });
-                var inPool = (!eR && hR && String(hR).indexOf('0x') === 0) || (eR && KNOWN.test(String(eR.message)));   // any endpoint has it
+                var inPool = took(eR, hR);   // any endpoint has it
                 // 0.1.85: a retry of the SAME call is that very tx, now in a pool: answer its hash, sign nothing
-                if (inPool) return sameIntent(u, job) ? done(null, txHashOf(u.raw)) : above();
+                if (inPool) return sameIntent(u, job) ? done(null, txHashOf(raw)) : above();
                 if (definite && eR.rejectedByAll.every(function (m2) { return /nonce too low/i.test(m2); })) { forget(job.address, u); st.unk = null; return above(); }
                 // underpriced: a version of it priced higher sits in a pool → sign above it
-                if (definite && eR.rejectedByAll.some(function (m2) { return SLOT_TAKEN.test(m2); })) return sameIntent(u, job) ? done(null, txHashOf(u.raw)) : above();
+                if (definite && eR.rejectedByAll.some(function (m2) { return SLOT_TAKEN.test(m2); })) return sameIntent(u, job) ? done(null, txHashOf(u.bump ? u.bump.raw : u.raw)) : above();
                 var ge = new Error('ETH_GAP: an earlier Ethereum transaction (nonce ' + u.nonce + ', tx ' + txHashOf(u.raw)
                     + ') may not have reached the network and was re-sent without a clear answer (' + (eR ? eR.message : 'no tx hash') + '). '
                     + 'Nothing new was signed, so nothing can queue behind it; a later attempt signs once the network has that nonce.');
@@ -258,19 +273,25 @@
          *  promise of one payment for ever: after STALE_MS a retry is signed again, which is why the page asks for a second
          *  press before it re-sends a transfer whose outcome was unknown (0.1.88, app.js doSend). */
         function gate() {
-            var now = _now(), t = null;
+            var now = _now(), ts = [], silent = null;
             st.tried = st.tried.filter(function (x) { return now - x.at < STALE_MS; });
-            for (var i = st.tried.length - 1; i >= 0 && !t; i--) if (sameIntent(st.tried[i], job)) t = st.tried[i];
-            if (!t) return price();
-            lookup(rpc, t.hash, function (found) {
-                if (found === true) return done(null, t.hash);
-                if (found === false) return price();
+            // 0.1.96: every copy of the same call (the original and its fee-bumped copies), newest first
+            for (var i = st.tried.length - 1; i >= 0; i--) if (sameIntent(st.tried[i], job)) ts.push(st.tried[i]);
+            (function each(j) {
+                if (j >= ts.length) return silent ? gap(silent) : price();
+                lookup(rpc, ts[j].hash, function (found) {
+                    if (found === true) return done(null, ts[j].hash);
+                    if (found === null && !silent) silent = ts[j];
+                    each(j + 1);
+                });
+            })(0);
+            function gap(t) {
                 var le = new Error('ETH_GAP: an earlier attempt of this same transaction (tx ' + t.hash + ') got no clear answer, and no '
                     + 'Ethereum endpoint could say whether it is on the network. Nothing new was signed; '
                     + 'a later attempt signs once the earlier one is resolved or ' + Math.round(STALE_MS / 1000) + ' s old.');
                 le.notSent = true; le.gap = true;
                 done(le);
-            });
+            }
         }
         function price() {
             rpc.gasPrice(function (e2, gp0) {

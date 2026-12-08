@@ -257,7 +257,7 @@
             } else {                                          // pending just lagging our broadcast → keep counting
                 alloc = st.next; newNext = st.next + 1; newSync = st.syncAtMs;
             }
-            var u = st.unk;
+            var u = st.unk, stuck = null;
             if (!u) return gate();
             // 0.1.94 (fifth review): an attempt whose outcome is unknown stays unknown until the CHAIN settles its nonce:
             // the mined count past it, or every endpoint answering "nonce too low". A pending count, its age or its
@@ -285,7 +285,9 @@
                             }
                         }
                         if (!nb) return fire(u.bump);
-                        if (u.due) return bumpIt(nb);
+                        // 0.1.98 (verify of 0.1.97, M-1): a withdraw or refund WAITING behind it may spend the kept ETH (and
+                        // needs no balance read) to unblock itself: it would otherwise be signed behind bytes that cannot mine
+                        if (u.due || job.due) return bumpIt(nb);
                         // 0.1.97: a speed-up of a send with no deadline spends more: only from ETH not kept for open swaps
                         affordWith(st, rpc, job.address, nb.gp, (nb.gp - u.gp) * u.gasLimit, 0, function (eA) { if (eA) return fire(u.bump); bumpIt(nb); });
                     });
@@ -310,6 +312,7 @@
                 if (!b) return rpc.sendRawTransaction(u.raw, function (eR, hR) { answered(u.raw, eR, hR); });
                 rpc.sendRawTransaction(b.raw, function (eB, hB) {
                     if (took(eB, hB)) { flown(st, u.nonce, b.gp * u.gasLimit + u.value); return answered(b.raw, eB, hB); }
+                    if (eB && refusedByAll(eB) && eB.rejectedByAll.some(function (m2) { return FUNDS.test(m2); })) stuck = b;   // 0.1.98
                     if (eB && refusedByAll(eB) && !eB.rejectedByAll.some(function (m2) { return SLOT_TAKEN.test(m2); }) && u.bump === b) {
                         u.bump = null; keep(job.address, u, function () { });   // refused everywhere (e.g. funds): only the original stays
                     }
@@ -321,6 +324,7 @@
                 var definite = eR && refusedByAll(eR) && !eR.rejectedByAll.some(function (m2) { return KNOWN.test(m2); });
                 var inPool = took(eR, hR);   // any endpoint has it
                 // 0.1.85: a retry of the SAME call is that very tx, now in a pool: answer its hash, sign nothing
+                if (inPool && !sameIntent(u, job) && job.due && stuck) return stuckFor(stuck);
                 if (inPool) return sameIntent(u, job) ? done(null, txHashOf(raw)) : above();
                 if (definite && eR.rejectedByAll.every(function (m2) { return /nonce too low/i.test(m2); })) { forget(job.address, u); st.unk = null; return above(); }
                 // underpriced: a version of it priced higher sits in a pool → sign above it
@@ -330,6 +334,21 @@
                     + 'Nothing new was signed, so nothing can queue behind it; a later attempt signs once the network has that nonce.');
                 ge.notSent = true; ge.gap = true;
                 done(ge);
+            }
+            /** 0.1.98 (verify of 0.1.97): the earlier send went out again at its old price only, because its speed-up was
+             *  refused for funds. A withdraw or refund signed above it would wait behind bytes that cannot mine at today's
+             *  price and still count as sent, so it is NOT signed: a funds refusal (notSent, funds, the full address and the
+             *  ETH missing) that settle says out loud (ETH_SHORT, repeated) and retries; with the ETH there, the speed-up goes. */
+            function stuckFor(b) {
+                var cost = (b.gp - u.gp) * u.gasLimit + b.gp * job.gasLimit + job.value;   // the speed-up's extra + this deadline at that price
+                var e5 = new Error('ETH_STUCK: not sent: the earlier Ethereum transaction (nonce ' + u.nonce + ', tx ' + txHashOf(u.raw)
+                    + ') is priced under today\'s fee and this wallet lacks the ETH to speed it up, so this deadline would wait behind it. Send ETH on Ethereum to '
+                    + job.address + '. Nothing new was signed.');
+                e5.notSent = true; e5.funds = true; e5.address = job.address; e5.costWei = cost;
+                standing(st, rpc, job.address, b.gp, 0, function (eS, r) {
+                    e5.shortWei = !eS && cost + r.inFlight - r.balance > 0n ? cost + r.inFlight - r.balance : cost;
+                    done(e5);
+                });
             }
             /** The re-broadcast attempt is in a pool (or its slot is spent): this send signs strictly above it. */
             function above() {

@@ -25,17 +25,20 @@
     var kv = {}, cmds = [], mds = {
         kvSet: function (k, v, cb) { kv[k] = String(v); cb && cb(null); },
         kvGet: function (k, d, cb) { cb(kv[k] === undefined ? d : kv[k]); },
-        // the store's SQL as H2 runs it: the list, a compare-and-set UPDATE, a create-once INSERT
+        // the store's SQL as H2 runs it: the list, a compare-and-set UPDATE, a create-once INSERT; a bare UPDATE/INSERT
+        // answers no row count (MDS: results:false), one wrapped in SELECT COUNT(*) AS N FROM FINAL TABLE (...) answers it
         sql: function (q, cb) {
-            var S = "'((?:[^']|'')*)'", un = function (x) { return x.split("''").join("'"); }, m;
+            var S = "'((?:[^']|'')*)'", un = function (x) { return x.split("''").join("'"); }, m, n = null, W = 'SELECT COUNT(*) AS N FROM FINAL TABLE (';
+            if (q.indexOf(W) === 0 && q.charAt(q.length - 1) === ')') { q = q.slice(W.length, -1); n = true; }
+            var out = function (c) { return cb(n ? { status: true, rows: [{ N: c }] } : { status: true, results: false }); };
             if ((m = new RegExp('^UPDATE ax_kv SET v=' + S + ' WHERE k=' + S + ' AND v=' + S + '$').exec(q))) {
                 if (mds.failWrite && mds.failWrite(un(m[2]))) return cb({ status: false, error: 'sql failed: Database is closed' });
-                if (kv[un(m[2])] === un(m[3])) kv[un(m[2])] = un(m[1]);
-                return cb({ status: true });
+                if (kv[un(m[2])] !== un(m[3])) return out(0);
+                kv[un(m[2])] = un(m[1]); return out(1);
             }
             if ((m = new RegExp('^INSERT INTO ax_kv \\(k, v\\) VALUES \\(' + S + ', ' + S + '\\)$').exec(q))) {
                 if (kv[un(m[1])] !== undefined) return cb({ status: false, error: 'Unique index or primary key violation' });
-                kv[un(m[1])] = un(m[2]); return cb({ status: true });
+                kv[un(m[1])] = un(m[2]); return out(1);
             }
             var rows = []; for (var k in kv) if (k.indexOf('door_fwd_') === 0) rows.push({ K: k, V: kv[k] }); cb({ status: true, rows: rows });
         },
@@ -136,6 +139,19 @@
         D.processForwards(deps, function () { });          // pass 2 sends it
         held.shift()();                                     // pass 1 resumes with its stale copy
         T.eq('V3: a stale pass resumed after a newer pass sent the forward is refused: paid once, stays sent (0.0.204: paid twice)', [pays.length, st(HA)], [1, 'sent']);
+        // review of 0.0.205: two passes claim the same forward in the same millisecond. Both read it pending and write the
+        // same 'sending' JSON; only the one whose UPDATE changed the row may send (0.0.205 read the record back: both sent)
+        var HB = '0x' + 'b8'.repeat(32), realNow = Date.now; swaps[AX.swapdb.norm(HB)] = { hash: HB, status: 'COMPLETE', buyToken: 'USDT', buyAmount: '10' };
+        pays = []; held = []; D.queueForward(mds, HB, 'usdt', ADDR, function () { });
+        var sends = []; answer = function (cb) { sends.push(cb); };                           // a send answers late
+        AX.swapdb.getSwap = function (h, cb) { if (AX.swapdb.norm(h) === AX.swapdb.norm(HB)) return held.push(function () { cb(null, swaps[AX.swapdb.norm(h)]); }); cb(null, swaps[AX.swapdb.norm(h)] || null); };
+        Date.now = function () { return 1796700000000; };
+        D.processForwards(deps, function () { }); D.processForwards(deps, function () { });   // both read it pending
+        T.eq('review: two passes, both holding the pending record', held.length, 2);
+        held.shift()(); held.shift()();                                     // both claim in the same ms, before either send answers
+        Date.now = realNow;
+        while (sends.length) sends.shift()(null, '0x' + 'fb'.repeat(32));
+        T.eq('review: two passes claiming one forward in the same millisecond send it ONCE (0.0.205: twice)', [pays.length, st(HB)], [1, 'sent']);
         AX.wallet.sendUsdt = realUsdt; AX.swapdb.getSwap = realGetSwap;
     })();
     // 0.0.167 (review, MINOR): 'sending' is saved (checked) BEFORE the send; a failed save sends nothing; a 'sending' record

@@ -26,19 +26,19 @@
         kvSet: function (k, v, cb) { kv[k] = String(v); cb && cb(null); },
         kvGet: function (k, d, cb) { cb(kv[k] === undefined ? d : kv[k]); },
         // the store's SQL as H2 runs it: the list, a compare-and-set UPDATE, a create-once INSERT; a bare UPDATE/INSERT
-        // answers no row count (MDS: results:false), one wrapped in SELECT COUNT(*) AS N FROM FINAL TABLE (...) answers it
+        // answers nothing (MDS: results:false); one wrapped in SELECT v FROM FINAL TABLE (...) answers the rows IT changed
         sql: function (q, cb) {
-            var S = "'((?:[^']|'')*)'", un = function (x) { return x.split("''").join("'"); }, m, n = null, W = 'SELECT COUNT(*) AS N FROM FINAL TABLE (';
+            var S = "'((?:[^']|'')*)'", un = function (x) { return x.split("''").join("'"); }, m, n = null, W = 'SELECT v FROM FINAL TABLE (';
             if (q.indexOf(W) === 0 && q.charAt(q.length - 1) === ')') { q = q.slice(W.length, -1); n = true; }
-            var out = function (c) { return cb(n ? { status: true, rows: [{ N: c }] } : { status: true, results: false }); };
+            var out = function (v) { return cb(n ? { status: true, rows: v === null ? [] : [{ V: v }] } : { status: true, results: false }); };
             if ((m = new RegExp('^UPDATE ax_kv SET v=' + S + ' WHERE k=' + S + ' AND v=' + S + '$').exec(q))) {
                 if (mds.failWrite && mds.failWrite(un(m[2]))) return cb({ status: false, error: 'sql failed: Database is closed' });
-                if (kv[un(m[2])] !== un(m[3])) return out(0);
-                kv[un(m[2])] = un(m[1]); return out(1);
+                if (kv[un(m[2])] !== un(m[3])) return out(null);
+                kv[un(m[2])] = un(m[1]); return out(un(m[1]));
             }
             if ((m = new RegExp('^INSERT INTO ax_kv \\(k, v\\) VALUES \\(' + S + ', ' + S + '\\)$').exec(q))) {
                 if (kv[un(m[1])] !== undefined) return cb({ status: false, error: 'Unique index or primary key violation' });
-                kv[un(m[1])] = un(m[2]); return out(1);
+                kv[un(m[1])] = un(m[2]); return out(un(m[2]));
             }
             var rows = []; for (var k in kv) if (k.indexOf('door_fwd_') === 0) rows.push({ K: k, V: kv[k] }); cb({ status: true, rows: rows });
         },
@@ -150,8 +150,18 @@
         T.eq('review: two passes, both holding the pending record', held.length, 2);
         held.shift()(); held.shift()();                                     // both claim in the same ms, before either send answers
         Date.now = realNow;
+        var claimB = JSON.parse(kv[D.fwdKey(HB)]);
+        T.ok('W1: the claim stores its own owner token', claimB.status === 'sending' && typeof claimB.owner === 'string' && claimB.owner.length > 16);
         while (sends.length) sends.shift()(null, '0x' + 'fb'.repeat(32));
         T.eq('review: two passes claiming one forward in the same millisecond send it ONCE (0.0.205: twice)', [pays.length, st(HB)], [1, 'sent']);
+        // W1: the outcome is written only by the owner: a claim whose stored owner is no longer its own token writes nothing
+        var HC = '0x' + 'c8'.repeat(32); swaps[AX.swapdb.norm(HC)] = { hash: HC, status: 'COMPLETE', buyToken: 'USDT', buyAmount: '10' };
+        pays = []; D.queueForward(mds, HC, 'usdt', ADDR, function () { });
+        D.processForwards(deps, function () { });                          // claims and sends; the send answers late
+        var other = JSON.parse(kv[D.fwdKey(HC)]); other.owner = 'another-attempt'; kv[D.fwdKey(HC)] = JSON.stringify(other);
+        while (sends.length) sends.shift()(null, '0x' + 'fc'.repeat(32));
+        var fC = JSON.parse(kv[D.fwdKey(HC)]);
+        T.eq('W1: an outcome write from an attempt that no longer owns the claim is refused', [pays.length, fC.status, fC.owner], [1, 'sending', 'another-attempt']);
         AX.wallet.sendUsdt = realUsdt; AX.swapdb.getSwap = realGetSwap;
     })();
     // 0.0.167 (review, MINOR): 'sending' is saved (checked) BEFORE the send; a failed save sends nothing; a 'sending' record

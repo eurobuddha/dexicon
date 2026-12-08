@@ -25,7 +25,20 @@
     var kv = {}, cmds = [], mds = {
         kvSet: function (k, v, cb) { kv[k] = String(v); cb && cb(null); },
         kvGet: function (k, d, cb) { cb(kv[k] === undefined ? d : kv[k]); },
-        sql: function (q, cb) { var rows = []; for (var k in kv) if (k.indexOf('door_fwd_') === 0) rows.push({ K: k, V: kv[k] }); cb({ status: true, rows: rows }); },
+        // the store's SQL as H2 runs it: the list, a compare-and-set UPDATE, a create-once INSERT
+        sql: function (q, cb) {
+            var S = "'((?:[^']|'')*)'", un = function (x) { return x.split("''").join("'"); }, m;
+            if ((m = new RegExp('^UPDATE ax_kv SET v=' + S + ' WHERE k=' + S + ' AND v=' + S + '$').exec(q))) {
+                if (mds.failWrite && mds.failWrite(un(m[2]))) return cb({ status: false, error: 'sql failed: Database is closed' });
+                if (kv[un(m[2])] === un(m[3])) kv[un(m[2])] = un(m[1]);
+                return cb({ status: true });
+            }
+            if ((m = new RegExp('^INSERT INTO ax_kv \\(k, v\\) VALUES \\(' + S + ', ' + S + '\\)$').exec(q))) {
+                if (kv[un(m[1])] !== undefined) return cb({ status: false, error: 'Unique index or primary key violation' });
+                kv[un(m[1])] = un(m[2]); return cb({ status: true });
+            }
+            var rows = []; for (var k in kv) if (k.indexOf('door_fwd_') === 0) rows.push({ K: k, V: kv[k] }); cb({ status: true, rows: rows });
+        },
         cmdR: function (c, cb) { cmds.push(c); cb(null, { txpowid: '0x' + 'aa'.repeat(32) }); }
     };
     var swaps = {}; var realGet = AX.swapdb.getSwap; AX.swapdb.getSwap = function (h, cb) { cb(null, swaps[AX.swapdb.norm(h)] || null); };
@@ -86,14 +99,53 @@
             [!!got, JSON.parse(kv[D.fwdKey(H7)]).status], [true, 'sent']);
         delete kv[D.fwdKey(H7)];
     })();
+    // 0.0.205, fifth review V3/V4: a forward's status only moves forward; an unknown send outcome is never sent again
+    (function () {
+        var ADDR = '0xdAC17F958D2ee523a2206206994597C13D831ec7', H8 = '0x' + '88'.repeat(32), H9 = '0x' + '99'.repeat(32), HA = '0x' + 'a8'.repeat(32);
+        var deps = { mds: mds, rpc: {}, ctx: { eth: { privKey: '0x01', address: '0x' + '00'.repeat(20) } } };
+        var realUsdt = AX.wallet.sendUsdt, realGetSwap = AX.swapdb.getSwap, pays = [], answer = null;
+        AX.wallet.sendUsdt = function (rpc, priv, from, to, amt, cb) { pays.push(to + ':' + amt); answer(cb); };
+        Object.keys(kv).forEach(function (k) { if (k.indexOf('door_fwd_') === 0) delete kv[k]; });
+        [H8, H9, HA].forEach(function (h) { swaps[AX.swapdb.norm(h)] = { hash: h, status: 'COMPLETE', buyToken: 'USDT', buyAmount: '10' }; });
+        var st = function (h) { return JSON.parse(kv[D.fwdKey(h)]).status; };
+        // V4: a 10 USDT transfer whose reply was lost (MAY have gone out) → review; later polls never pay it again
+        D.queueForward(mds, H8, 'usdt', ADDR, function () { });
+        answer = function (cb) { var e = new Error('eth_sendRawTransaction failed on all RPCs: transport'); e.txHash = '0x' + 'f8'.repeat(32); e.nonce = 7; cb(e); };
+        D.processForwards(deps, function () { });
+        answer = function (cb) { cb(null, '0x' + 'f9'.repeat(32)); };
+        D.processForwards(deps, function () { }); D.processForwards(deps, function () { });
+        T.eq('V4: an unknown send outcome → review (with the full tx hash), never paid again by a later poll (0.0.204: pending, paid again)',
+            [pays.length, st(H8), JSON.parse(kv[D.fwdKey(H8)]).err.indexOf('0x' + 'f8'.repeat(32)) >= 0], [1, 'review', true]);
+        var rv = null; D.retryForward(mds, H8, function (e) { rv = e; });
+        T.eq('V3: RETRY of a forward in review is refused: it stays review, nothing is sent', [!!rv, st(H8), pays.length], [true, 'review', 1]);
+        // a send PROVEN not to have gone out is tried again
+        pays = []; D.queueForward(mds, H9, 'usdt', ADDR, function () { });
+        answer = function (cb) { var e = new Error('ETH_FEE_REFUSED: nothing was signed'); e.notSent = true; cb(e); };
+        D.processForwards(deps, function () { });
+        T.eq('V4: a send proven not to have gone out stays pending', [pays.length, st(H9)], [1, 'pending']);
+        answer = function (cb) { cb(null, '0x' + 'fa'.repeat(32)); };
+        D.processForwards(deps, function () { });
+        T.eq('V4: and is sent on the next poll', [pays.length, st(H9)], [2, 'sent']);
+        var r9 = null; D.retryForward(mds, H9, function (e) { r9 = e; });
+        T.eq('V3: RETRY of a SENT forward is refused and it stays sent (0.0.204: back to pending, paid twice)', [!!r9, st(H9)], [true, 'sent']);
+        // V3: a stale pass (its swap read answered late) after a newer pass sent the forward: refused, paid once
+        pays = []; D.queueForward(mds, HA, 'usdt', ADDR, function () { });
+        var held = [];
+        AX.swapdb.getSwap = function (h, cb) { if (held.length === 0 && AX.swapdb.norm(h) === AX.swapdb.norm(HA)) return held.push(function () { cb(null, swaps[AX.swapdb.norm(h)]); }); cb(null, swaps[AX.swapdb.norm(h)] || null); };
+        D.processForwards(deps, function () { });          // pass 1 waits on its swap read
+        D.processForwards(deps, function () { });          // pass 2 sends it
+        held.shift()();                                     // pass 1 resumes with its stale copy
+        T.eq('V3: a stale pass resumed after a newer pass sent the forward is refused: paid once, stays sent (0.0.204: paid twice)', [pays.length, st(HA)], [1, 'sent']);
+        AX.wallet.sendUsdt = realUsdt; AX.swapdb.getSwap = realGetSwap;
+    })();
     // 0.0.167 (review, MINOR): 'sending' is saved (checked) BEFORE the send; a failed save sends nothing; a 'sending' record
     // this runtime did not start (Dexicon stopped mid-send) becomes 'review' — never sent again blindly
     (function () {
         var H5 = '0x' + '55'.repeat(32), H6 = '0x' + '66'.repeat(32), failSave = false, seenSending = null;
         swaps[AX.swapdb.norm(H5)] = { hash: H5, status: 'COMPLETE', buyToken: 'mxUSDT', buyAmount: '2' };
         swaps[AX.swapdb.norm(H6)] = { hash: H6, status: 'COMPLETE', buyToken: 'mxUSDT', buyAmount: '3' };
-        var realSet = mds.kvSet, realCmd = mds.cmdR;
-        mds.kvSet = function (k, v, cb) { if (failSave && k === 'door_fwd_' + AX.swapdb.norm(H5)) return cb(new Error('sql failed: Database is closed')); realSet(k, v, cb); };
+        var realCmd = mds.cmdR;
+        mds.failWrite = function (k) { return failSave && k === 'door_fwd_' + AX.swapdb.norm(H5); };
         mds.cmdR = function (c, cb) { seenSending = JSON.parse(kv['door_fwd_' + AX.swapdb.norm(H5)]).status; cmds.push(c); cb(null, { txpowid: '0x' + 'cc'.repeat(32) }); };
         Object.keys(kv).forEach(function (k) { if (k.indexOf('door_fwd_') === 0) delete kv[k]; });
         D.queueForward(mds, H5, 'minima', 'MxG080CRJB1D4NHGRYGNF7Q52FK7023UM3FUUPVD1W1WCQZSA8MDQ25982N842G', function () { });
@@ -113,7 +165,7 @@
             T.eq('0.0.167: "sending" from a stopped runtime → review, never re-sent', [f6.status, cmds.length], ['review', 0]);
             T.ok('0.0.167: review says to check the chain', /may already have been sent/.test(D.statusText(swaps[AX.swapdb.norm(H6)], f6)));
         });
-        mds.kvSet = realSet; mds.cmdR = realCmd;
+        mds.failWrite = null; mds.cmdR = realCmd;
     })();
     AX.swapdb.getSwap = realGet; AX.wallet.sendUsdt = realSend;
 })();

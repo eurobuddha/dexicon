@@ -225,7 +225,7 @@
         var f = fwds[DB.norm(s.hash)] || null, ev = events[DB.norm(s.hash)] || [];
         return { f: f, head: C.swapHead(s, f), steps: C.swapSteps(s, ev, f), proof: C.swapProof(s, ev, f) };
     }
-    function retryBtn(s, f) { return f && (f.status === 'failed' || f.status === 'review') ? '<div class="door-actions"><button onclick="DexiconDoors.retry(\'' + PD.jsArg(s.hash) + '\')">RETRY FORWARD</button></div>' : ''; }
+    function retryBtn(s, f) { return f && f.status === 'failed' ? '<div class="door-actions"><button onclick="DexiconDoors.retry(\'' + PD.jsArg(s.hash) + '\')">RETRY FORWARD</button></div>' : ''; }
     function swapItem(s) {
         var x = swapParts(s), h = x.head, note = s.status === 'STARTED' ? C.refundNote(s) : '';
         h.sub = C.when(s.created);
@@ -238,7 +238,7 @@
         $('doorLiveHead').hidden = !live.length;
         box.innerHTML = live.map(swapItem).join('');
     }
-    function retry(hash) { DR.retryForward(AX.mds, hash, function () { notice('Forward for ' + hash + ' queued again — the service retries on the next block.', 'posted'); refresh(); }); }
+    function retry(hash) { DR.retryForward(AX.mds, hash, function (e) { notice(e ? 'Forward for ' + hash + ' not queued again: ' + e.message : 'Forward for ' + hash + ' queued again — the service retries on the next block.', e ? 'error' : 'posted'); refresh(); }); }
 
     /** ASSETS › Ethereum card: the node's AtomiX wallet (seedrandom:ethbridge) — full address, ETH, ERC20 USDT. */
     function ethCard() {

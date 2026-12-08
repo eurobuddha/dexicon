@@ -237,11 +237,16 @@
      *  closed by settle's never-locked rule instead (it over-reserves meanwhile, never over-commits). */
     var orphans = [];
     function orphan(r) { if (!orphans.some(function (x) { return x.resId === r.resId; })) orphans.push(r); }
-    function cleanup(r, cb) { AX.swapdb.deleteSwapIf(r.hash, r.resId, function (eD) { if (eD) orphan(r); cb(eD || null); }); }
-    function sweepOrphans(cb) {
-        var list = orphans; orphans = [];
-        AX.flow.each(list, function (r, i, next) { cleanup(r, function () { next(); }); }, function () { cb(); });
+    /** 0.1.94 (fifth review, Later): an entry leaves the list only once its delete has succeeded, so a delete that
+     *  hangs (and its step is given up) leaves it there for the next step. */
+    function cleanup(r, cb) {
+        orphan(r);
+        AX.swapdb.deleteSwapIf(r.hash, r.resId, function (eD) {
+            if (!eD) orphans = orphans.filter(function (x) { return x.resId !== r.resId; });
+            cb(eD || null);
+        });
     }
+    function sweepOrphans(cb) { AX.flow.each(orphans.slice(), function (r, i, next) { cleanup(r, function () { next(); }); }, function () { cb(); }); }
 
     AX.ethops = { make: make, contractId: EH.contractId, NET: EH.NET,
         ensureAllowance: ensureAllowance, MAX_UINT: MAX_UINT, reserveUsdt: reserveUsdt, USDT_GATE_MAX_MS: USDT_GATE_MAX_MS,

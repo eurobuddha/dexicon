@@ -129,6 +129,8 @@
     Rpc.prototype.getBalance = function (addr, cb) { this.callStr('eth_getBalance', [addr, 'latest'], big(cb)); };
     /** Nonce at the "pending" tag — the count EthTx allocates from (fresh read each send; see F1 self-heal). */
     Rpc.prototype.getTransactionCount = function (addr, cb) { this.callStr('eth_getTransactionCount', [addr, 'pending'], big(cb)); };
+    /** 0.1.94: the MINED count ("latest"): a nonce below it is settled on chain. */
+    Rpc.prototype.getMinedCount = function (addr, cb) { this.callStr('eth_getTransactionCount', [addr, 'latest'], big(cb)); };
     Rpc.prototype.gasPrice = function (cb) { this.callStr('eth_gasPrice', [], big(cb)); };
     Rpc.prototype.blockNumber = function (cb) { this.callStr('eth_blockNumber', [], big(cb)); };
     /** The latest block's unix-second timestamp — the clock the HTLC vault enforces timelocks against. */

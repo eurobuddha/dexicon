@@ -69,22 +69,10 @@
         if (!why) return null;
         var e = new Error(String(why)); e.notSent = true; e.expired = true; return e;
     }
-    /** F1 (0.1.93): the least price that replaces a tx priced gp in a pool: +12.5%, rounded up (0n: no floor). */
-    function bump(gp) { return typeof gp === 'bigint' && gp > 0n ? (gp * 1125n + 999n) / 1000n : 0n; }
-    /** F1: an unknown-outcome attempt with a deadline, in a context with timers: once its deadline has passed and no
-     *  send of this address is queued to take its nonce, a zero-value transfer to myself is sent instead (doSend fills
-     *  the nonce with it at the bumped price), so an expired lock does not wait for the next real send to be replaced.
-     *  Stops as soon as that attempt is resolved (st.unk is no longer it). */
-    var WATCH_MS = 30000;
-    function watchExpired(job, u) {
-        if (!u.authorize || typeof g.setTimeout !== 'function') return;
-        var s = slot(job.address);
-        g.setTimeout(function tick() {
-            if (s.st.unk !== u) return;
-            if (refused(u) && !s.busy && !s.q.length)
-                send(job.rpc, job.privHex, job.address, job.chainId, job.address, '0x', 0n, 21000n, function () {}, null);
-            g.setTimeout(tick, WATCH_MS);
-        }, WATCH_MS);
+    /** The mined transaction count of address (eth_getTransactionCount "latest"): cb(number) or cb(null) when unknown. */
+    function mined(rpc, address, cb) {
+        if (typeof rpc.getMinedCount !== 'function') return cb(null);
+        rpc.getMinedCount(address, function (e, n) { cb(e || n == null ? null : Number(n)); });
     }
     function refusedByAll(e) {
         var r = e && e.rejectedByAll;
@@ -147,7 +135,7 @@
     }
 
     function doSend(st, job, done) {
-        var rpc = job.rpc, alloc, newNext, newSync, no0 = refused(job), floorGp = 0n, filling = null;
+        var rpc = job.rpc, alloc, newNext, newSync, no0 = refused(job);
         if (no0) return done(no0);   // R2: it waited in the queue past its deadline
         rpc.getTransactionCount(job.address, function (e1, pendingBig) {
             if (e1) return done(notSent(e1));
@@ -160,39 +148,51 @@
                 alloc = st.next; newNext = st.next + 1; newSync = st.syncAtMs;
             }
             var u = st.unk;
-            // the chain is past it (in a pool or mined, ours or not), or it is too old to bring back (0.1.85, third review
-            // of 0.1.84: re-broadcast hours later at its old gas price, the urgent tx signed above it could not mine). An
-            // aged-out attempt's slot is then taken by the stale-nonce heal above (alloc = pending) at today's price: its
-            // first failure is at least STALE_MS old, so syncAtMs (never moved past it by a failure) is too.
-            // 0.1.93 (F1): an EXPIRED attempt is kept until its nonce is resolved by a replacement (below): "pending" past its
-            // nonce may be that very lock waiting in a pool, and age does not make it go away
-            if (u && !refused(u) && (pending > u.nonce || now - u.at >= STALE_MS)) st.unk = u = null;
             if (!u) return gate();
-            // third review T1: an unknown attempt whose own deadline has passed (a taker's lock after the maker gave up
-            // its notice) is NEVER broadcast again. Its nonce is filled by THIS send instead: signed at u.nonce, it either
-            // fills the gap (u never reached a node) or replaces u in the pools (the expired lock is cancelled); a refusal
-            // that the slot is taken means u is out of our hands (mined or held at a higher price) and is forgotten.
-            if (refused(u)) return fill();
-            // 0.1.84 (B1): an earlier attempt's outcome is unknown and the chain has not passed its nonce. If it never
-            // reached a node it is a GAP: everything signed above it would queue behind it and never mine (the time-
-            // critical withdraw that reveals a secret, a refund, a counter-leg). Re-broadcast THOSE SAME BYTES first:
-            // the same transaction, so it cannot pay twice; accepted / "already known" = the gap is filled, sign above it.
-            rpc.sendRawTransaction(u.raw, function (eR, hR) {
-                if (eR && eR.stopped) return fill();   // T1: its deadline passed between endpoint attempts
-                var inPool = (!eR && hR && String(hR).indexOf('0x') === 0) || (eR && KNOWN.test(String(eR.message)));   // any endpoint has it
-                // 0.1.85: a retry of the SAME call is that very tx, now in a pool: answer its hash, sign nothing
-                if (inPool) return sameIntent(u, job) ? done(null, txHashOf(u.raw)) : above();
-                if (eR && refusedByAll(eR) && eR.rejectedByAll.some(function (m) { return SLOT_TAKEN.test(m); })) { st.unk = null; return above(); }
-                var ge = new Error('ETH_GAP: an earlier Ethereum transaction (nonce ' + u.nonce + ', tx ' + txHashOf(u.raw)
-                    + ') may not have reached the network and was re-sent without a clear answer (' + (eR ? eR.message : 'no tx hash') + '). '
-                    + 'Nothing new was signed, so nothing can queue behind it; a later attempt signs once the earlier one is resolved or '
-                    + Math.round(STALE_MS / 1000) + ' s old.');
-                ge.notSent = true; ge.gap = true;
-                done(ge);
-            }, u.authorize ? function () { var no = refused(u); return no ? no.message : null; } : null);
-            /** T1: sign this send at the expired attempt's nonce (see above). F1 (0.1.93): at a price that replaces it in any
-             *  pool: at least its own price + 12.5%, rounded up (geth asks +10%, others up to +12.5%). */
-            function fill() { alloc = u.nonce; newNext = Math.max(st.next, u.nonce + 1); floorGp = bump(u.gp); filling = u; gate(); }
+            // 0.1.94 (fifth review): an attempt whose outcome is unknown stays unknown until the CHAIN settles its nonce:
+            // the mined count past it, or every endpoint answering "nonce too low". A pending count, its age or its
+            // deadline never settle it, and no OTHER call is ever signed at its nonce (0.1.92-0.1.93 replaced an expired
+            // one with another send or a self-transfer, and 0.1.85-0.1.91 re-used it after STALE_MS: both removed).
+            mined(rpc, job.address, function (m) {
+                if (m !== null && m > u.nonce) { st.unk = u = null; return gate(); }
+                // 0.1.84 (B1): it may be a GAP: everything signed above it would queue behind it and never mine (the time-
+                // critical withdraw that reveals a secret, a refund, a counter-leg), so it goes out again FIRST. 0.1.94: if
+                // today's price is above what it paid (0.1.85 F2: hours later at its old price it cannot mine), the SAME
+                // call is signed again at its nonce at max(today, its price + 12.5%): whichever of the two mines, the call
+                // runs once. Above the fee ceiling, or without a quote, its bytes go out as they are. Its deadline is not
+                // asked: it may already be in a pool, so this creates no outcome that was not already possible (the swap
+                // stays "MAY have locked" and is refunded if unmatched).
+                rpc.gasPrice(function (eq, gq) {
+                    rpc.baseFeePerGasOrZero(function (_eb, bf) {
+                        var want = eq ? 0n : priced(gq, bf), gp = (u.gp * 1125n + 999n) / 1000n, raw = u.raw;
+                        if (want > u.gp) {
+                            if (want > gp) gp = want;
+                            if (gp <= MAX_GAS_PRICE_WEI) {
+                                try { raw = AX.eth.signLegacyTx({ nonce: u.nonce, gasPriceWei: gp, gasLimit: u.gasLimit, to: u.to, value: u.value, data: u.data }, job.privHex, u.chainId); }
+                                catch (e) { raw = u.raw; }
+                            }
+                        }
+                        again(raw, raw === u.raw ? u.gp : gp);
+                    });
+                });
+            });
+            function again(raw, gp) {
+                rpc.sendRawTransaction(raw, function (eR, hR) {
+                    var definite = eR && refusedByAll(eR) && !eR.rejectedByAll.some(function (m2) { return KNOWN.test(m2); });
+                    if (!definite && raw !== u.raw) { u.raw = raw; u.gp = gp; }   // the newer bytes may be out: they are u now
+                    var inPool = (!eR && hR && String(hR).indexOf('0x') === 0) || (eR && KNOWN.test(String(eR.message)));   // any endpoint has it
+                    // 0.1.85: a retry of the SAME call is that very tx, now in a pool: answer its hash, sign nothing
+                    if (inPool) return sameIntent(u, job) ? done(null, txHashOf(u.raw)) : above();
+                    if (definite && eR.rejectedByAll.every(function (m2) { return /nonce too low/i.test(m2); })) { st.unk = null; return above(); }
+                    // underpriced: a version of it priced higher sits in a pool → sign above it
+                    if (definite && eR.rejectedByAll.some(function (m2) { return SLOT_TAKEN.test(m2); })) return sameIntent(u, job) ? done(null, txHashOf(u.raw)) : above();
+                    var ge = new Error('ETH_GAP: an earlier Ethereum transaction (nonce ' + u.nonce + ', tx ' + txHashOf(u.raw)
+                        + ') may not have reached the network and was re-sent without a clear answer (' + (eR ? eR.message : 'no tx hash') + '). '
+                        + 'Nothing new was signed, so nothing can queue behind it; a later attempt signs once the network has that nonce.');
+                    ge.notSent = true; ge.gap = true;
+                    done(ge);
+                });
+            }
             /** The re-broadcast attempt is in a pool (or its slot is spent): this send signs strictly above it. */
             function above() {
                 if (alloc <= u.nonce) { alloc = u.nonce + 1; newNext = alloc + 1; }
@@ -225,12 +225,10 @@
                 if (e2) return done(notSent(e2));
                 rpc.baseFeePerGasOrZero(function (_e3, baseFee) {
                     var gp = priced(gp0, baseFee);
-                    if (gp < floorGp) gp = floorGp;   // F1: a replacement pays the bump
                     if (gp <= MAX_GAS_PRICE_WEI) return sign(gp);
                     // One endpoint's word is not enough to refuse a claim/refund near its deadline, nor to sign an
                     // absurd fee: ask two OTHER endpoints of the fallback list and take the median of the three.
                     requote(rpc, gp, function (median, quotes) {
-                        if (median !== null && median < floorGp) median = floorGp;
                         if (median !== null && median <= MAX_GAS_PRICE_WEI) return sign(median);
                         var fe = new Error('ETH_FEE_REFUSED: the Ethereum RPC quoted a gas price of ' + gp.toString() + ' wei'
                             + (quotes ? ' (median with two other endpoints ' + median.toString() + ' wei; quotes ' + quotes + ')' : ' and no two other endpoints answered a re-quote')
@@ -245,10 +243,8 @@
              *  (it was set to now on every failure, so repeated failures postponed the STALE_MS heal for ever): it keeps the
              *  value this send's allocation computed (now only when it allocated from an in-sync or healed "pending"). */
             function skip(n) { if (st.next < n + 1) st.next = n + 1; st.syncAtMs = newSync; }
-            /** T1: this send took the unknown attempt's nonce (accepted, or the slot is taken): that attempt is settled. */
-            function forgetUnk() { if (st.unk && st.unk.nonce === alloc) st.unk = null; }
             function sign(gp) {
-                var raw, no1 = refused(job), gpSigned = gp;
+                var raw, no1 = refused(job);
                 if (no1) return done(no1);   // R2: nothing signed; the slot alloc stays free (st.next is untouched)
                 try {
                     raw = AX.eth.signLegacyTx(
@@ -274,16 +270,7 @@
                             if (e4 && refusedByAll(e4)) {
                                 // refused everywhere: nothing went out. A taken slot (another instance's tx, or a lagging
                                 // "pending" read) is skipped from now on instead of being refused again until the heal.
-                                if (filling && st.unk === filling) {
-                                    // F1: the replacement of an expired attempt was refused. "nonce too low" = that nonce is
-                                    // MINED (the expired lock or another tx): forget it and send this job normally, now.
-                                    // Underpriced (or any other refusal) = it still waits in a pool: keep it, and price the
-                                    // next replacement above this one; nothing of this job went out.
-                                    if (e4.rejectedByAll.some(function (m) { return /nonce too low/i.test(m); })) { st.unk = null; return doSend(st, job, done); }
-                                    if (e4.rejectedByAll.some(function (m) { return /underpriced/i.test(m); }) && gpSigned > filling.gp) filling.gp = gpSigned;
-                                    return done(notSent(e4));
-                                }
-                                if (e4.rejectedByAll.some(function (m) { return SLOT_TAKEN.test(m); })) { skip(alloc); forgetUnk(); }
+                                if (e4.rejectedByAll.some(function (m) { return SLOT_TAKEN.test(m); })) skip(alloc);
                                 return done(notSent(e4));
                             }
                             if (e4 || !txHash || String(txHash).indexOf('0x') !== 0) {   // MAY have gone out
@@ -292,13 +279,11 @@
                                 // keep the bytes: the next send re-broadcasts them first (an older unknown below this one was
                                 // accepted on its own re-broadcast, or this send would not have been signed); and remember the
                                 // call, so a retry of it is answered with this tx instead of a second one (0.1.85)
-                                st.unk = { nonce: alloc, raw: raw, at: _now(), to: job.to, data: job.data, value: job.value, authorize: job.authorize, gp: gpSigned };
-                                watchExpired(job, st.unk);
+                                st.unk = { nonce: alloc, raw: raw, at: _now(), to: job.to, data: job.data, value: job.value, gp: gp, gasLimit: job.gasLimit, chainId: job.chainId };
                                 if (eu.txHash) st.tried.push({ hash: eu.txHash, to: job.to, data: job.data, value: job.value, at: st.unk.at });
                                 return done(eu);
                             }
                             st.next = newNext; st.syncAtMs = newSync;    // commit ONLY after a successful broadcast
-                            forgetUnk();
                             done(null, txHash);
                         });
                     }, job.authorize ? function () { var no = refused(job); return no ? no.message : null; } : null);

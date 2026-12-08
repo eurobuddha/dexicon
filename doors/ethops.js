@@ -19,8 +19,9 @@
     function make(rpc, privHex, address) {
         var NET = EH.NET;
 
-        function tx(call, cb, authorize) {
-            ETX.send(rpc, privHex, address, NET.chainId, call.to, call.data, 0n, BigInt(call.gas), cb, authorize);
+        /** due (0.1.97): a withdraw or refund — a deadline — is never refused by the ETH kept for open swaps (ethtx). */
+        function tx(call, cb, authorize, due) {
+            ETX.send(rpc, privHex, address, NET.chainId, call.to, call.data, 0n, BigInt(call.gas), cb, authorize, null, due);
         }
 
         return {
@@ -44,8 +45,8 @@
             newContract: function (senderMinima, receiverEth, hashlock, timelockUnix, token, amountRaw, requestAmountRaw, otc, cb, authorize) {
                 tx(EH.newContract(senderMinima, receiverEth, hashlock, timelockUnix, token, amountRaw, requestAmountRaw, otc), cb, authorize);
             },
-            withdraw: function (contractId, preimage, cb) { tx(EH.withdraw(contractId, preimage), cb); },
-            refund: function (contractId, cb) { tx(EH.refund(contractId), cb); },
+            withdraw: function (contractId, preimage, cb) { tx(EH.withdraw(contractId, preimage), cb, null, true); },
+            refund: function (contractId, cb) { tx(EH.refund(contractId), cb, null, true); },
             /** Is this leg still collectable (not withdrawn/refunded)? cb(err, bool). */
             canCollect: function (contractId, cb) {
                 var call = EH.canCollectCall(contractId);

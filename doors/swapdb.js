@@ -355,7 +355,7 @@
         insertMyHtlc: insertMyHtlc, getRequest: getRequest,
         upsertSwap: upsertSwap, insertSwapIfAbsent: insertSwapIfAbsent, setSwapStatus: setSwapStatus, setSwapContractId: setSwapContractId,
         rememberLockCoin: rememberLockCoin, rememberedLockCoin: rememberedLockCoin,
-        getSwap: getSwap, deleteSwap: deleteSwap, deleteSwapIf: deleteSwapIf, allSwaps: allSwaps, activeHashes: activeHashes,
+        hasStore: function () { return !!(M && g.MDS && typeof g.MDS.sql === 'function'); }, getSwap: getSwap, deleteSwap: deleteSwap, deleteSwapIf: deleteSwapIf, allSwaps: allSwaps, activeHashes: activeHashes,
         upsertOpenTrade: upsertOpenTrade, openTrades: openTrades, tradeByHash: tradeByHash, markTradeExecuted: markTradeExecuted,
         markTradeRefunded: markTradeRefunded, recentTrades: recentTrades, executedTrades: executedTrades
     };

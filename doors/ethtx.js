@@ -50,7 +50,7 @@
         if (!_store) return cb(null);
         // 0.1.96: raw/gp are the ORIGINAL bytes for good; bump is the newest fee-bumped copy of the same call at the same nonce
         var v = JSON.stringify({ nonce: a.nonce, raw: a.raw, at: a.at, to: a.to, data: a.data, value: String(a.value), gp: String(a.gp), gasLimit: String(a.gasLimit), chainId: a.chainId,
-            bump: a.bump ? { raw: a.bump.raw, gp: String(a.bump.gp) } : null });
+            bump: a.bump ? { raw: a.bump.raw, gp: String(a.bump.gp) } : null, due: !!a.due });
         _store.kvSet(unkPrefix(a.chainId, address) + a.nonce, v, function (e) { cb(e || null); });
     }
     function forget(address, a) { if (_store && a) _store.kvDel(unkPrefix(a.chainId, address) + a.nonce, function () { }); }
@@ -68,17 +68,80 @@
                 try {
                     a = JSON.parse(rows[i].V !== undefined ? rows[i].V : rows[i].v);
                     a = { nonce: Number(a.nonce), raw: String(a.raw), at: Number(a.at), to: a.to, data: a.data, value: BigInt(a.value), gp: BigInt(a.gp), gasLimit: BigInt(a.gasLimit), chainId: a.chainId,
-                        bump: a.bump && a.bump.raw ? { raw: String(a.bump.raw), gp: BigInt(a.bump.gp) } : null };
+                        bump: a.bump && a.bump.raw ? { raw: String(a.bump.raw), gp: BigInt(a.bump.gp) } : null, due: !!a.due };
                 } catch (x) { continue; }
                 all.push(a); if (!best || a.nonce > best.nonce) best = a;
             }
             for (i = 0; i < all.length; i++) if (all[i] !== best) forget(job.address, all[i]);
-            if (best && !st.unk) st.unk = best;
+            if (best && !st.unk) { st.unk = best; flown(st, best.nonce, (best.bump ? best.bump.gp : best.gp) * best.gasLimit + best.value); }
             st.loaded = true;
             cb(null);
         });
     }
     function busyErr() { var e = new Error('ETH_BUSY: another instance is broadcasting — retry'); e.busy = true; e.notSent = true; return e; }
+
+    // 0.1.97 (buy-side maker gas): the ETH every open swap's withdraw or refund may still need is KEPT. A send without a
+    // deadline (a counter-leg lock, a taker start, an approval, a forward, a manual send, the fee bump of one of those) is
+    // refused before signing when it would leave less than that; a withdraw or refund (due) is never refused by it.
+    // Counted live from the swap records at every check (so it survives a restart): withdraw/refund gas x the open swaps
+    // of every source, at this send's own signing price. Sources: this context's swapdb (built in) plus any a host adds
+    // with useReserve(name, fn(cb(err, n))) — DexiconPro links its second market, Dexicon its fixed share for AtomiX.
+    var _owed = {};
+    function useReserve(name, fn) { if (typeof fn === 'function') _owed[name] = fn; else delete _owed[name]; }
+    function gasEach() { var G = AX.ethhtlc && AX.ethhtlc.NET && AX.ethhtlc.NET.gas; return BigInt(G ? Math.max(G.withdraw, G.refund) : 160000); }
+    /** This context's own swaps: one withdraw or refund for every swap not COMPLETE / REFUNDED / ERROR (engine.sweepGas). */
+    function owedHere(cb) {
+        if (!AX.swapdb || typeof AX.swapdb.activeHashes !== 'function' || (AX.swapdb.hasStore && !AX.swapdb.hasStore())) return cb(null, 0);   // no swap store here: no swaps
+        AX.swapdb.activeHashes(function (e, open) { cb(e || (Array.isArray(open) ? null : new Error('no swap list')), e ? 0 : (open || []).length); });
+    }
+    function owedAll(cb) {
+        var fns = [owedHere], n = 0, k;
+        for (k in _owed) fns.push(_owed[k]);
+        (function next(i) {
+            if (i >= fns.length) return cb(null, n);
+            var called = false;
+            try { fns[i](function (e, m) { if (called) return; called = true; if (e) return cb(e); n += Math.max(0, Number(m) || 0); next(i + 1); }); }
+            catch (x) { if (!called) { called = true; cb(x); } }
+        })(0);
+    }
+    /** Our own transactions sent (or maybe sent) but not mined: a node counts their cost against the balance (overdraft).
+     *  ponytail: in memory plus the stored unknown attempts; a send that went out cleanly just before a restart is not
+     *  counted until it mines (minutes). Persist the clean ones too if that window ever matters. */
+    function flown(st, nonce, cost) {
+        for (var i = 0; i < st.flight.length; i++) if (st.flight[i].nonce === nonce) { if (cost > st.flight[i].cost) st.flight[i].cost = cost; return; }
+        st.flight.push({ nonce: nonce, cost: cost });
+    }
+    function eth(wei) { return AX.dec ? AX.dec.formatUnits(wei < 0n ? 0n : wei, 18) + ' ETH' : String(wei) + ' wei'; }
+    function reserveErr(msg) { var e = new Error('ETH_RESERVE: ' + msg); e.notSent = true; e.reserve = true; return e; }
+    /** cb(err, r): r = { balance, inFlight, keep, n, free } at gas price gp, for `address` (st = its slot state).
+     *  free = balance - inFlight - keep. Any read that fails is an error: a spend without a deadline then waits. */
+    function standing(st, rpc, address, gp, extraN, cb) {
+        if (!rpc || typeof rpc.getBalance !== 'function') return cb(reserveErr('the ETH balance cannot be read on this connection, so nothing that could use the gas kept for open withdraws and refunds is sent. Nothing was signed.'));
+        owedAll(function (eO, n) {
+            if (eO) return cb(reserveErr('the open swaps could not be counted (' + (eO.message || eO) + '), so the ETH they may need is unknown. Nothing was signed.'));
+            rpc.getBalance(address, function (eB, bal) {
+                if (eB || bal == null) return cb(reserveErr('the ETH balance could not be read (' + ((eB && eB.message) || 'no answer') + '). Nothing was signed.'));
+                mined(rpc, address, function (m) {
+                    if (m !== null) st.flight = st.flight.filter(function (f) { return f.nonce >= m; });
+                    var inFlight = st.flight.reduce(function (t, f) { return t + f.cost; }, 0n), keep = gp * gasEach() * BigInt(n + (extraN || 0));
+                    var b = BigInt(bal);
+                    cb(null, { balance: b, inFlight: inFlight, keep: keep, n: n + (extraN || 0), free: b - inFlight - keep });
+                });
+            });
+        });
+    }
+    /** cb(err|null): may a spend of ownWei (no deadline) go out without touching the kept ETH? */
+    function affordWith(st, rpc, address, gp, ownWei, extraN, cb) {
+        standing(st, rpc, address, gp, extraN, function (e, r) {
+            if (e) return cb(e);
+            if (r.free >= ownWei) return cb(null, r);
+            var e2 = reserveErr('not sent: it costs up to ' + eth(ownWei) + ', and this wallet keeps ' + eth(r.keep) + ' for the withdraws and refunds its '
+                + r.n + ' open swap' + (r.n === 1 ? '' : 's') + ' may still need (balance ' + eth(r.balance) + (r.inFlight > 0n ? ', ' + eth(r.inFlight) + ' of it in transactions not yet mined' : '')
+                + '). Send at least ' + eth(ownWei - r.free) + ' more on Ethereum to ' + address + ' first. Nothing was signed.');
+            e2.shortWei = ownWei - r.free; e2.address = address;
+            cb(e2, r);
+        });
+    }
 
     // 0.1.83 (live 30 Nov 2026: a maker's USDT counter-leg failed, its row stayed LOCKED and was never retried): every
     // send error says whether the tx PROVABLY went nowhere. err.notSent = true: it failed before eth_sendRawTransaction,
@@ -98,6 +161,7 @@
         'tx fee \\(.*\\) exceeds', 'exceeds the configured cap', 'rate.?limit', 'too many requests', '\\b429\\b', 'malformed', 'rlp',
         'could not decode', 'invalid transaction', 'method not found', 'method [^,;]*(?:does not exist|not (?:allowed|supported|available))',
         'unsupported method'].join('|'), 'i');   // 0.1.85: "not allowed / supported / available" only of a METHOD
+    var FUNDS = /insufficient funds|overdraft/i;   // 0.1.97: a refusal for lack of ETH (said loudly by settle for a withdraw or refund)
     var SLOT_TAKEN = /nonce too low|replacement transaction underpriced/i, KNOWN = /already.?known|known transaction|already imported/i;
     function notSent(e) { e.notSent = true; return e; }
     /** R2 (review of 0.1.89): authorize() is asked when the job leaves the queue, right before signing and right before
@@ -144,7 +208,7 @@
     }
 
     function slot(address) {
-        return ADDR[address] || (ADDR[address] = { st: { next: -1, syncAtMs: 0, unk: null, tried: [], loaded: false }, q: [], busy: false });
+        return ADDR[address] || (ADDR[address] = { st: { next: -1, syncAtMs: 0, unk: null, tried: [], loaded: false, flight: [] }, q: [], busy: false });
     }
     /** Forget all cached nonce state — call on a chain/endpoint switch so we cold-start from the new node. */
     function resetAll() { ADDR = {}; }
@@ -155,11 +219,13 @@
      * before (0.1.95, optional): before(info, go) runs once the tx is signed and stored and BEFORE its broadcast, with
      * info = { hash, nonce } (full tx hash); go(err) — an err means it is not broadcast (a definite not-sent). A caller
      * that must name the tx even if its own later write fails (Dexicon's forwards) records it here.
+     * due (0.1.97): true for a withdraw or refund (a deadline): never refused by the ETH kept for open swaps. Anything
+     * else is refused before signing (ETH_RESERVE, notSent) when it would leave less than that.
      */
-    function send(rpc, privHex, address, chainId, to, data, value, gasLimit, cb, authorize, before) {
+    function send(rpc, privHex, address, chainId, to, data, value, gasLimit, cb, authorize, before, due) {
         var s = slot(address);
         s.q.push({ rpc: rpc, privHex: privHex, address: address, chainId: chainId, to: to, data: data,
-            value: value == null ? 0n : value, gasLimit: gasLimit, cb: AX.flow.once(cb), authorize: authorize || null, before: before || null });
+            value: value == null ? 0n : value, gasLimit: gasLimit, cb: AX.flow.once(cb), authorize: authorize || null, before: before || null, due: !!due });
         pump(s);
     }
 
@@ -219,18 +285,23 @@
                             }
                         }
                         if (!nb) return fire(u.bump);
-                        // written before it goes out (same row: same nonce, the original kept); not writable → it does not go out
-                        var u2 = {}; for (var k in u) u2[k] = u[k];
-                        u2.bump = nb;
-                        keep(job.address, u2, function (eK) {
-                            if (eK) return fire(u.bump);
-                            u.bump = nb;
-                            var hb = txHashOf(nb.raw);
-                            if (hb) st.tried.push({ hash: hb, to: u.to, data: u.data, value: u.value, at: u.at });   // a retry looks this copy up too
-                            fire(nb);
-                        });
+                        if (u.due) return bumpIt(nb);
+                        // 0.1.97: a speed-up of a send with no deadline spends more: only from ETH not kept for open swaps
+                        affordWith(st, rpc, job.address, nb.gp, (nb.gp - u.gp) * u.gasLimit, 0, function (eA) { if (eA) return fire(u.bump); bumpIt(nb); });
                     });
                 });
+                function bumpIt(nb) {
+                    // written before it goes out (same row: same nonce, the original kept); not writable → it does not go out
+                    var u2 = {}; for (var k in u) u2[k] = u[k];
+                    u2.bump = nb;
+                    keep(job.address, u2, function (eK) {
+                        if (eK) return fire(u.bump);
+                        u.bump = nb;
+                        var hb = txHashOf(nb.raw);
+                        if (hb) st.tried.push({ hash: hb, to: u.to, data: u.data, value: u.value, at: u.at });   // a retry looks this copy up too
+                        fire(nb);
+                    });
+                }
             });
             /** The fee-bumped copy first (if any); whenever it is not clearly accepted (refused, silent, timed out, unknown),
              *  the ORIGINAL bytes go out too: the same call at the same nonce, so only one of them can ever mine. The
@@ -238,7 +309,7 @@
             function fire(b) {
                 if (!b) return rpc.sendRawTransaction(u.raw, function (eR, hR) { answered(u.raw, eR, hR); });
                 rpc.sendRawTransaction(b.raw, function (eB, hB) {
-                    if (took(eB, hB)) return answered(b.raw, eB, hB);
+                    if (took(eB, hB)) { flown(st, u.nonce, b.gp * u.gasLimit + u.value); return answered(b.raw, eB, hB); }
                     if (eB && refusedByAll(eB) && !eB.rejectedByAll.some(function (m2) { return SLOT_TAKEN.test(m2); }) && u.bump === b) {
                         u.bump = null; keep(job.address, u, function () { });   // refused everywhere (e.g. funds): only the original stays
                     }
@@ -317,6 +388,11 @@
              *  value this send's allocation computed (now only when it allocated from an in-sync or healed "pending"). */
             function skip(n) { if (st.next < n + 1) st.next = n + 1; st.syncAtMs = newSync; }
             function sign(gp) {
+                if (job.due) return signNow(gp);
+                // 0.1.97: no deadline → only from ETH not kept for the open swaps' withdraws and refunds
+                affordWith(st, rpc, job.address, gp, job.gasLimit * gp + job.value, 0, function (eA) { if (eA) return done(eA); signNow(gp); });
+            }
+            function signNow(gp) {
                 var raw, no1 = refused(job);
                 if (no1) return done(no1);   // R2: nothing signed; the slot alloc stays free (st.next is untouched)
                 try {
@@ -324,7 +400,7 @@
                         { nonce: alloc, gasPriceWei: gp, gasLimit: job.gasLimit, to: job.to, value: job.value, data: job.data },
                         job.privHex, job.chainId);
                 } catch (e) { return done(notSent(e)); }
-                var att = { nonce: alloc, raw: raw, at: _now(), to: job.to, data: job.data, value: job.value, gp: gp, gasLimit: job.gasLimit, chainId: job.chainId };
+                var att = { nonce: alloc, raw: raw, at: _now(), to: job.to, data: job.data, value: job.value, gp: gp, gasLimit: job.gasLimit, chainId: job.chainId, due: job.due };
                 keep(job.address, att, function (eK) {
                     if (eK) return done(notSent(new Error('ETH_STORE: this attempt could not be recorded before its broadcast (' + (eK.message || eK) + '). Nothing was sent.')));
                     if (!job.before) return broadcast(raw, gp, att);
@@ -358,7 +434,14 @@
                                 // "pending" read) is skipped from now on instead of being refused again until the heal.
                                 if (e4.rejectedByAll.some(function (m) { return SLOT_TAKEN.test(m); })) skip(alloc);
                                 forget(job.address, att);
-                                return done(notSent(e4));
+                                if (!e4.rejectedByAll.some(function (m) { return FUNDS.test(m); })) return done(notSent(e4));
+                                // 0.1.97: refused for funds: say how much ETH it lacks, and where to send it (full address)
+                                var cost = gp * job.gasLimit + job.value;
+                                e4.funds = true; e4.address = job.address; e4.costWei = cost;
+                                return standing(st, rpc, job.address, gp, 0, function (eS, r) {
+                                    if (!eS) e4.shortWei = cost + r.inFlight - r.balance > 0n ? cost + r.inFlight - r.balance : cost;
+                                    done(notSent(e4));
+                                });
                             }
                             if (e4 || !txHash || String(txHash).indexOf('0x') !== 0) {   // MAY have gone out
                                 var eu = e4 || new Error('no clear answer: ' + txHash);
@@ -368,10 +451,12 @@
                                 // call, so a retry of it is answered with this tx instead of a second one (0.1.85)
                                 if (st.unk && st.unk.nonce !== alloc) forget(job.address, st.unk);   // a newer unknown replaces it
                                 st.unk = att;   // already in the store
+                                flown(st, alloc, gp * job.gasLimit + job.value);
                                 if (eu.txHash) st.tried.push({ hash: eu.txHash, to: job.to, data: job.data, value: job.value, at: st.unk.at });
                                 return done(eu);
                             }
                             st.next = newNext; st.syncAtMs = newSync;    // commit ONLY after a successful broadcast
+                            flown(st, alloc, gp * job.gasLimit + job.value);
                             forget(job.address, att);
                             done(null, txHash);
                         });
@@ -415,5 +500,19 @@
         })();
     }
 
-    AX.ethtx = { send: send, priced: priced, resetAll: resetAll, useLock: useLock, useStore: useStore, _storeOf: function () { return _store; }, _setNow: function (fn) { _now = fn; }, STALE_MS: STALE_MS, MAX_GAS_PRICE_WEI: MAX_GAS_PRICE_WEI };
+    /** 0.1.97: the ETH an address keeps for its open swaps, at today's signing price. cb(err, { balance, inFlight, keep,
+     *  n, free, price }); extraN = withdraws/refunds of swaps not yet recorded (a maker deciding on a buy). For the
+     *  maker's accept gate and a host's Max. */
+    function reserve(rpc, address, extraN, cb) {
+        if (!rpc || typeof rpc.gasPrice !== 'function' || typeof rpc.baseFeePerGasOrZero !== 'function') return cb(reserveErr('the gas price cannot be read on this connection.'));
+        rpc.gasPrice(function (e, gq) {
+            if (e) return cb(reserveErr('the gas price could not be read (' + e.message + ').'));
+            rpc.baseFeePerGasOrZero(function (_e, bf) {
+                var gp = priced(gq, _e ? 0n : bf);
+                standing(slot(address).st, rpc, address, gp, extraN, function (e2, r) { if (r) r.price = gp; cb(e2, r); });
+            });
+        });
+    }
+    AX.ethtx = { send: send, priced: priced, resetAll: resetAll, useLock: useLock, useStore: useStore, useReserve: useReserve, reserve: reserve, owedHere: owedHere,
+        FUNDS: FUNDS, ethText: eth, _storeOf: function () { return _store; }, _setNow: function (fn) { _now = fn; }, STALE_MS: STALE_MS, MAX_GAS_PRICE_WEI: MAX_GAS_PRICE_WEI };
 })(typeof globalThis !== 'undefined' ? globalThis : this);
